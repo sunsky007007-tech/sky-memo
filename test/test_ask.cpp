@@ -49,11 +49,13 @@ static int codePointCount(const std::string &s) {
     return n;
 }
 
-// Mirrors advancePage() in main.cpp: pixel-measured lines, break at a space.
+// Mirrors advancePage() in main.cpp for CJK-dense answers: fixed 16 px cells.
+// Firmware now uses cjkTakeFit (proportional ASCII) with kAskLines = 5.
 static const int kAskLineW = 176;
-static const int kAskLines = 4;
+static const int kAskLines = 5;
 static const int kAskCellW = 16;
 static const int kAsciiW = 8;
+// 176 / 16 = 11 CJK cells per line; 5 lines => 55 cells per page.
 
 static int cpWidth(const char *p) {
     unsigned char c = (unsigned char)*p;
@@ -121,15 +123,24 @@ static void testPaging() {
     CHECK(splitPages("").size() == 1, "empty answer is still one page");
     CHECK(splitPages("short").size() == 1, "short ASCII -> 1 page");
 
-    // Capacity: 172 px. ASCII is 8 px -> 21 per line; CJK is 16 px -> 10 per line.
+    // Capacity with the simplified ASCII=8 model: 22/line × 5 lines = 110.
     std::string a100(100, 'a');
-    CHECK(splitPages(a100).size() == 2, "100 ASCII chars -> 2 pages");
+    CHECK(splitPages(a100).size() == 1, "100 ASCII chars -> 1 page");
+    std::string a200(200, 'a');
+    CHECK(splitPages(a200).size() == 2, "200 ASCII chars -> 2 pages");
 
+    // CJK: 11/line × 5 lines = 55 cells per page.
     std::string hanzi;
     for (int i = 0; i < 45; i++) hanzi += "\xE4\xB8\xAD";
     std::vector<std::string> hp = splitPages(hanzi);
-    CHECK(hp.size() == 2, "45 hanzi -> 2 pages");
-    CHECK(codePointCount(hp[0]) == 40, "page 1 holds 40 hanzi");
+    CHECK(hp.size() == 1, "45 hanzi -> 1 page");
+    CHECK(codePointCount(hp[0]) == 45, "single page holds all 45 hanzi");
+
+    std::string hanzi60;
+    for (int i = 0; i < 60; i++) hanzi60 += "\xE4\xB8\xAD";
+    std::vector<std::string> hp60 = splitPages(hanzi60);
+    CHECK(hp60.size() == 2, "60 hanzi -> 2 pages");
+    CHECK(codePointCount(hp60[0]) == 55, "page 1 holds 55 hanzi");
 
     // The real English answer from the device, which exposed word-splitting.
     std::string real =

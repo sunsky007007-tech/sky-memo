@@ -1397,8 +1397,10 @@ static void captureFromHold() {
 
     waitRelease(PIN_BOOT);
 
-    if (stageToPending(tmpBase, baseName, sizeof(baseName)) <= 0) {
+    bool staged = stageToPending(tmpBase, baseName, sizeof(baseName)) > 0;
+    if (!staged) {
         // Could not even stage it; keep the temp file rather than delete audio.
+        // Path construction below must stay on notes/tmp*, not pending/.
         snprintf(baseName, sizeof(baseName), "%s", tmpBase);
         Serial.printf("[note] staging failed, kept %s in notes/\n", baseName);
     }
@@ -1417,8 +1419,8 @@ static void captureFromHold() {
     }
 
     if (!netOnline()) {
-        // The recording is already safe under a pending name; the queue will
-        // pick it up next time the device has a connection.
+        // Prefer a pending name when staging worked; otherwise the WAV is still
+        // under notes/tmp* and the queue will not see it until it is staged.
         Serial.printf("[note] offline, %s queued\n", baseName);
         // Stash the time so the queue can write it later.
         cloudSetCreatedAt(startedAt);
@@ -1433,6 +1435,8 @@ static void captureFromHold() {
 
     if (!keyConfigured()) {
         Serial.printf("[note] api key missing, %s queued\n", baseName);
+        // Same as offline: keep the speaking time for a later drain.
+        cloudSetCreatedAt(startedAt);
         showNotice("No API key", "Queued");
         delay(1500);
         scanAudioFiles();
@@ -1450,7 +1454,8 @@ static void captureFromHold() {
     cloudSetCreatedAt(startedAt);
 
     currentSerial = serial;
-    pendingPath(path, sizeof(path), baseName, ".wav");
+    if (staged) pendingPath(path, sizeof(path), baseName, ".wav");
+    else notePath(path, sizeof(path), Kind::Note, baseName, ".wav");
     int rc = cloudProcessNoteOnTask(path, baseName, stageCb);
     currentSerial = 1;
     if (rc != 0) {
@@ -1622,7 +1627,10 @@ static void saveNavState() {
 // nothing usable to restore, in which case the caller keeps the defaults.
 static bool restoreNavState() {
     if (savedNav.magic != kNavMagic) return false;
-    if (savedNav.page > (uint8_t)Page::Item) return false;
+    // Ask is a real page (after Item in the enum). Rejecting anything past Item
+    // made a sleep on the answer screen fail restore and drop back to Home while
+    // the panel still showed the Ask image.
+    if (savedNav.page > (uint8_t)Page::Ask) return false;
     page = (Page)savedNav.page;
     homeRow = savedNav.homeRow % 3;
     menuIndex = savedNav.menuIndex % kMenuCount;

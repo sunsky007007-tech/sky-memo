@@ -193,3 +193,20 @@ mode was implemented and removed three times: the short-pulse waveform does not
 fully settle the pigment, so the controller's idea of what is on the glass drifts
 away from the glass itself and the image degrades into noise. Each refresh takes
 1.84 s. See the comment block in `src/epd.cpp` before attempting it again.
+
+## Copyright and third parties
+
+Copyright (c) 2026 孙凯意 (Kaiyi Sun). **All rights reserved.**
+
+This project is **not** open source. See [`LICENSE`](LICENSE): no permission is
+granted to copy, modify, or redistribute the SKY sources unless you have a
+separate written agreement with the copyright holder.
+
+Build dependencies (Adafruit GFX / BusIO, Espressif ESP32 Arduino / ESP-IDF,
+etc.) keep their own licenses; required notices are collected in
+[`NOTICE`](NOTICE). Keep API keys out of git (`include/secrets.h` is ignored;
+use `include/secrets.h.example`).
+
+Chinese docs: [`docs/设计文档.md`](docs/设计文档.md),
+[`docs/使用说明书.md`](docs/使用说明书.md),
+[`docs/测试用例设计.md`](docs/测试用例设计.md).

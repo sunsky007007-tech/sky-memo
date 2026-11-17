@@ -1,0 +1,73 @@
+SKY — third-party notices
+========================
+
+The SKY firmware itself is proprietary (see LICENSE). The build depends on
+the following third-party software, which retains its own copyright and
+license terms. Redistribution of binaries that include these components must
+preserve the required copyright and disclaimer notices.
+
+---------------------------------------------------------------------------
+Adafruit GFX Library
+---------------------------------------------------------------------------
+License: BSD License
+Copyright (c) 2012 Adafruit Industries. All rights reserved.
+
+Fetched via PlatformIO: adafruit/Adafruit GFX Library
+
+Redistribution and use in source and binary forms, with or without
+modification, are permitted provided that the following conditions are met:
+
+- Redistributions of source code must retain the above copyright notice,
+  this list of conditions and the following disclaimer.
+- Redistributions of binary form must reproduce the above copyright notice,
+  this list of conditions and the following disclaimer in the documentation
+  and/or other materials provided with the distribution.
+
+THIS SOFTWARE IS PROVIDED BY THE COPYRIGHT HOLDERS AND CONTRIBUTORS "AS IS"
+AND ANY EXPRESS OR IMPLIED WARRANTIES, INCLUDING, BUT NOT LIMITED TO, THE
+IMPLIED WARRANTIES OF MERCHANTABILITY AND FITNESS FOR A PARTICULAR PURPOSE
+ARE DISCLAIMED.
+
+---------------------------------------------------------------------------
+Adafruit BusIO
+---------------------------------------------------------------------------
+License: MIT
+Copyright (c) 2017 Adafruit Industries
+
+Permission is hereby granted, free of charge, to any person obtaining a copy
+of this software and associated documentation files (the "Software"), to deal
+in the Software without restriction, including without limitation the rights
+to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+copies of the Software, and to permit persons to whom the Software is
+furnished to do so, subject to the following conditions:
+
+The above copyright notice and this permission notice shall be included in all
+copies or substantial portions of the Software.
+
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+IMPLIED.
+
+---------------------------------------------------------------------------
+Espressif ESP32 Arduino core / ESP-IDF (and related Espressif components)
+---------------------------------------------------------------------------
+License: typically Apache License 2.0 (see the copies shipped with the
+PlatformIO espressif32 platform and ESP-IDF).
+
+Copyright (c) Espressif Systems (Shanghai) CO LTD and contributors.
+
+When distributing firmware that links these components, include the Apache-2.0
+license text and any NOTICE files required by those packages.
+
+---------------------------------------------------------------------------
+Hardware reference
+---------------------------------------------------------------------------
+Target board: Waveshare ESP32-S3-ePaper-1.54 (and related Waveshare docs /
+examples). Board documentation and example code from Waveshare, if used, remain
+under Waveshare's terms; this NOTICE does not re-license them.
+
+---------------------------------------------------------------------------
+Cloud APIs
+---------------------------------------------------------------------------
+Runtime calls to Alibaba Cloud Bailian / DashScope are subject to Alibaba's
+API and service terms. API keys and account credentials are not part of this
+repository (see include/secrets.h.example).

@@ -93,6 +93,10 @@ static bool processOne() {
 
     Serial.printf("[queue] retrying %s (attempt %d)\n", base, tries + 1);
     syncStageStep = 1;      // UPLOADING until the first callback arrives
+    // Drop any sticky recording timestamp from a previous note. Without this,
+    // cloudProcessNote keeps the last createdAt (it only reloads when empty) and
+    // relative dates for note N+1 resolve against note N's day.
+    cloudSetCreatedAt("");
     int rc = cloudProcessNoteOnTask(wav, base, onStage);
     if (rc != 0) {
         int now = bumpPendingFailures(base);
