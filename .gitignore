@@ -1,0 +1,14 @@
+.pio/
+.pio-core/
+.vscode/
+*.bin
+*.elf
+.DS_Store
+
+# Holds the API key / Wi-Fi. Only the .example file belongs in git.
+secrets.ini
+**/secrets.h
+inkmemo/
+
+# Local debug notes may contain Wi-Fi passwords / router details.
+NOTES-wifi-mac-block.md

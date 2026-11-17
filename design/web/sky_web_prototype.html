@@ -1,0 +1,1078 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8" />
+<meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover" />
+<title>SKY · Web 原型</title>
+<link rel="preconnect" href="https://fonts.googleapis.com" />
+<link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
+<link href="https://fonts.googleapis.com/css2?family=DM+Sans:ital,opsz,wght@0,9..40,500;0,9..40,700;1,9..40,500&family=Instrument+Serif:ital@0;1&display=swap" rel="stylesheet" />
+<style>
+  :root {
+    --bg: #e9ecef;
+    --paper: #f7f8f9;
+    --ink: #14181c;
+    --muted: #5c6570;
+    --line: #d5dade;
+    --accent: #0b6e4f;
+    --accent-soft: #d8efe6;
+    --warn: #b42318;
+    --cal: #e4e0f2;
+    --task: #f3ebd4;
+    --nav: #1c2228;
+    --radius: 18px;
+    --phone-w: 390px;
+  }
+  * { box-sizing: border-box; }
+  body {
+    margin: 0;
+    font-family: "DM Sans", system-ui, sans-serif;
+    background:
+      radial-gradient(ellipse 80% 50% at 20% 0%, #dfe8e4 0%, transparent 55%),
+      radial-gradient(ellipse 60% 40% at 90% 10%, #dde3ea 0%, transparent 50%),
+      #cfd5db;
+    color: var(--ink);
+    min-height: 100vh;
+  }
+  .stage {
+    display: grid;
+    grid-template-columns: minmax(280px, 420px) minmax(320px, 1fr);
+    gap: 28px;
+    max-width: 1180px;
+    margin: 0 auto;
+    padding: 28px 20px 48px;
+    align-items: start;
+  }
+  @media (max-width: 900px) {
+    .stage { grid-template-columns: 1fr; padding: 12px 12px 40px; }
+    .spec { order: 2; }
+  }
+  /* Real phone: drop frame/spec, fill the viewport like the live app. */
+  @media (max-width: 700px) {
+    body { background: var(--bg); min-height: 100dvh; }
+    .stage { display: block; padding: 0; max-width: none; }
+    .spec, .desktop-hint, .tabs-desktop, .notch { display: none !important; }
+    .phone-wrap { position: static; width: 100%; }
+    .phone {
+      width: 100%; height: 100dvh; max-height: none;
+      border: 0; border-radius: 0; box-shadow: none;
+    }
+    .screen {
+      padding: max(8px, env(safe-area-inset-top)) 16px
+               calc(88px + env(safe-area-inset-bottom)) 16px;
+    }
+    .dock {
+      left: max(14px, env(safe-area-inset-left));
+      right: max(14px, env(safe-area-inset-right));
+      bottom: max(14px, env(safe-area-inset-bottom));
+    }
+  }
+  .spec h1 {
+    font-family: "Instrument Serif", Georgia, serif;
+    font-weight: 400;
+    font-size: 2.2rem;
+    margin: 0 0 8px;
+    letter-spacing: -0.02em;
+  }
+  .spec .lead { color: var(--muted); margin: 0 0 20px; line-height: 1.5; font-size: 0.95rem; }
+  .spec h2 {
+    font-size: 0.72rem;
+    letter-spacing: 0.12em;
+    text-transform: uppercase;
+    color: var(--muted);
+    margin: 22px 0 10px;
+  }
+  .spec ul { margin: 0; padding: 0; list-style: none; }
+  .spec li {
+    background: rgba(247,248,249,0.85);
+    border: 1px solid var(--line);
+    border-radius: 12px;
+    padding: 12px 14px;
+    margin-bottom: 8px;
+    font-size: 0.88rem;
+    line-height: 1.45;
+  }
+  .spec li b { display: block; margin-bottom: 4px; }
+  .spec code {
+    font-size: 0.8em;
+    background: #e8ecf0;
+    padding: 1px 6px;
+    border-radius: 4px;
+  }
+  .flow {
+    display: grid;
+    gap: 6px;
+    font-size: 0.82rem;
+    color: var(--muted);
+    margin-top: 8px;
+  }
+  .flow span {
+    display: flex; align-items: center; gap: 8px;
+  }
+  .flow i {
+    width: 22px; height: 22px; border-radius: 50%;
+    background: var(--accent); color: #fff;
+    font-style: normal; font-size: 0.7rem;
+    display: grid; place-items: center; flex: none;
+  }
+
+  /* Phone frame */
+  .phone-wrap { position: sticky; top: 16px; justify-self: center; }
+  .phone {
+    width: min(100%, var(--phone-w));
+    height: min(84vh, 780px);
+    background: var(--bg);
+    border-radius: 36px;
+    border: 10px solid #1a1e22;
+    box-shadow: 0 24px 60px rgba(20,24,28,0.28);
+    overflow: hidden;
+    display: flex;
+    flex-direction: column;
+    position: relative;
+  }
+  .notch {
+    height: 28px; flex: none;
+    display: flex; align-items: center; justify-content: center;
+    background: var(--bg);
+  }
+  .notch span {
+    width: 88px; height: 8px; border-radius: 8px; background: #1a1e22;
+  }
+  .screen {
+    flex: 1;
+    overflow: auto;
+    padding: 8px 16px 88px;
+    -webkit-overflow-scrolling: touch;
+  }
+  .view { display: none; animation: in 0.22s ease; }
+  .view.on { display: block; }
+  @keyframes in {
+    from { opacity: 0; transform: translateY(6px); }
+    to { opacity: 1; transform: none; }
+  }
+
+  .eyebrow {
+    font-size: 0.68rem; letter-spacing: 0.14em; text-transform: uppercase;
+    color: var(--muted); margin: 4px 0 2px;
+  }
+  .title {
+    font-family: "Instrument Serif", Georgia, serif;
+    font-size: 2.35rem; line-height: 1; margin: 0 0 12px;
+    letter-spacing: -0.02em;
+  }
+  .status {
+    display: inline-flex; gap: 6px; align-items: center;
+    background: #dde2e6;
+    color: var(--muted);
+    font-size: 0.72rem;
+    padding: 6px 10px;
+    border-radius: 999px;
+    margin-bottom: 16px;
+  }
+
+  .panel {
+    border-radius: var(--radius);
+    padding: 16px;
+    margin-bottom: 14px;
+  }
+  .panel.cal { background: var(--cal); }
+  .panel.tasks { background: var(--task); }
+  .panel.mem { background: var(--paper); border: 1px solid var(--line); }
+  .panel .label {
+    font-size: 0.68rem; letter-spacing: 0.12em; text-transform: uppercase;
+    color: var(--muted); margin-bottom: 6px;
+  }
+  .panel h3 {
+    font-family: "Instrument Serif", Georgia, serif;
+    font-size: 1.55rem; font-weight: 400; margin: 0 0 6px;
+  }
+  .panel p { margin: 0 0 12px; color: var(--muted); font-size: 0.9rem; line-height: 1.4; }
+
+  .btn {
+    display: inline-flex; align-items: center; justify-content: center;
+    border: 0; border-radius: 999px; padding: 10px 16px;
+    font: inherit; font-weight: 700; font-size: 0.88rem;
+    cursor: pointer; text-decoration: none; color: #fff;
+    background: var(--accent);
+  }
+  .btn.ghost {
+    background: transparent; color: var(--ink);
+    border: 1px solid rgba(20,24,28,0.18);
+  }
+  .btn.block { width: 100%; }
+  .btn.sm { padding: 8px 12px; font-size: 0.8rem; }
+  .tag-open, .tag-done {
+    font-size: 0.72rem; font-weight: 700; padding: 4px 8px; border-radius: 999px; flex: none;
+  }
+  .tag-open { background: #fff; border: 1px solid var(--line); color: var(--ink); }
+  .tag-done { background: #e2e6ea; color: var(--muted); border: 0; }
+  input.field, select.field {
+    width: 100%; border: 1px solid var(--line); border-radius: 10px;
+    padding: 10px 12px; font: inherit; margin: 8px 0; background: #fff;
+  }
+  .topics { display: flex; flex-wrap: wrap; gap: 6px; margin-bottom: 10px; }
+  .topic {
+    font-size: 0.72rem; background: #e8ecf0; color: var(--muted);
+    padding: 4px 8px; border-radius: 999px;
+  }
+  .facts {
+    background: #eef2f5; border-radius: 12px; padding: 10px 12px;
+    font-size: 0.85rem; margin-bottom: 10px; line-height: 1.45;
+  }
+  .facts b {
+    display: block; font-size: 0.66rem; letter-spacing: 0.1em;
+    text-transform: uppercase; color: var(--muted); margin-bottom: 4px;
+  }
+  .action-list {
+    list-style: none; margin: 0 0 10px; padding: 0;
+  }
+  .action-list li {
+    font-size: 0.88rem; line-height: 1.4;
+    padding: 6px 0; border-bottom: 1px solid var(--line);
+    color: var(--ink);
+  }
+  .action-list li:last-child { border-bottom: 0; }
+  .action-list .action-due {
+    color: var(--muted); font-variant-numeric: tabular-nums;
+  }
+  .pill-soft {
+    display: inline-flex; align-items: center;
+    background: #e2e6ea; color: var(--ink); font-size: 0.72rem; font-weight: 700;
+    letter-spacing: 0.06em; text-transform: uppercase;
+    padding: 6px 10px; border-radius: 999px;
+  }
+  .export-row { display: flex; justify-content: flex-end; margin: 0 0 8px; }
+  .btn.danger { background: transparent; color: var(--warn); border: 0; font-weight: 600; }
+
+  .task-row, .agenda-row, .mem-row {
+    display: flex; gap: 12px; align-items: flex-start;
+    background: var(--paper);
+    border-radius: 14px;
+    padding: 12px 12px;
+    margin-bottom: 8px;
+    cursor: pointer;
+    border: 1px solid transparent;
+  }
+  .task-row:hover, .agenda-row:hover, .mem-row:hover { border-color: var(--line); }
+  .check {
+    width: 22px; height: 22px; border-radius: 50%;
+    border: 2px solid #9aa3ad; flex: none; margin-top: 1px;
+  }
+  .check.on {
+    background: var(--accent); border-color: var(--accent);
+    box-shadow: inset 0 0 0 3px var(--paper);
+  }
+  .task-row .t { font-weight: 700; font-size: 0.95rem; }
+  .task-row .m, .agenda-row .m, .mem-row .m {
+    font-size: 0.75rem; color: var(--muted); margin-top: 3px;
+  }
+  .brand-mark {
+    font-weight: 700; font-size: 1.05rem; margin-top: 10px; letter-spacing: -0.03em;
+  }
+
+  .ask-bar {
+    display: flex; gap: 8px; margin: 14px 0 18px;
+  }
+  .ask-bar input {
+    flex: 1; border: 0; border-radius: 999px; padding: 12px 16px;
+    background: #dde3e8; font: inherit; outline: none;
+  }
+  .ask-bar .btn { padding: 0 16px; white-space: nowrap; }
+
+  .stats {
+    display: grid; grid-template-columns: 1fr 1fr; gap: 8px; margin: 4px 0 14px;
+  }
+  .stat {
+    border-radius: 14px; padding: 14px;
+    border: 0;
+  }
+  .stat b { display: block; font-size: 1.4rem; letter-spacing: -0.03em; }
+  .stat span { font-size: 0.68rem; letter-spacing: 0.1em; text-transform: uppercase; color: var(--muted); }
+  .stat.s1 { background: #e2e6ea; }
+  .stat.s2 { background: #ddd8ef; }
+  .stat.s3 { background: #efe6c8; }
+  .stat.s4 { background: #d8efe6; }
+
+  .filters { display: flex; flex-wrap: wrap; gap: 6px; margin: 12px 0 14px; }
+  .chip {
+    border: 0; border-radius: 999px; padding: 7px 12px;
+    background: #dde3e8; font: inherit; font-size: 0.8rem; font-weight: 600;
+    cursor: pointer; color: var(--ink);
+  }
+  .chip.on { background: var(--accent); color: #fff; }
+
+  .search {
+    width: 100%; border: 0; border-radius: 999px; padding: 12px 16px;
+    background: #dde3e8; font: inherit; margin-bottom: 4px; outline: none;
+  }
+
+  .card {
+    background: var(--paper);
+    border-radius: 16px;
+    padding: 14px;
+    margin-bottom: 12px;
+    border: 1px solid var(--line);
+  }
+  .card.selected { border-color: var(--accent); box-shadow: inset 0 0 0 1px var(--accent); }
+  .card .top { display: flex; justify-content: space-between; align-items: center; gap: 10px; }
+  .card .id { color: var(--muted); font-size: 0.8rem; flex: 1; }
+  .mem-pick {
+    display: grid; place-items: center; width: 22px; height: 22px; flex: none; cursor: pointer;
+  }
+  .mem-pick input { width: 16px; height: 16px; accent-color: var(--accent); cursor: pointer; }
+  .mem-batch {
+    display: flex; flex-wrap: wrap; gap: 8px; align-items: center; margin: 0 0 12px;
+  }
+  .mem-batch .btn { padding: 8px 12px; font-size: 0.8rem; }
+  .mem-sel-count { font-size: 0.78rem; color: var(--muted); }
+  .wifi-slots { display: flex; flex-direction: column; gap: 8px; margin: 12px 0; }
+  .wifi-slot {
+    display: flex; align-items: center; gap: 10px;
+    border: 1px solid var(--line); border-radius: 12px;
+    padding: 10px 12px; background: #f0f3f6;
+  }
+  .wifi-slot.on { background: var(--accent-soft); border-color: var(--accent); }
+  .wifi-slot.empty { opacity: 0.75; }
+  .wifi-slot .slot-n {
+    width: 26px; height: 26px; border-radius: 50%;
+    display: grid; place-items: center; flex: none;
+    font-size: 0.72rem; font-weight: 700; background: #dde3e8;
+  }
+  .wifi-slot.on .slot-n { background: var(--accent); color: #fff; }
+  .wifi-slot .slot-body { flex: 1; min-width: 0; }
+  .wifi-slot .slot-ssid { font-weight: 700; font-size: 0.9rem; }
+  .wifi-slot .slot-meta { font-size: 0.72rem; color: var(--muted); margin-top: 2px; }
+  .wifi-slot .slot-act { display: flex; gap: 4px; flex: none; }
+  .wifi-slot .slot-act .btn { padding: 6px 10px; font-size: 0.72rem; }
+  .badge {
+    font-size: 0.68rem; font-weight: 700; letter-spacing: 0.06em;
+    text-transform: uppercase; background: var(--accent-soft); color: var(--accent);
+    padding: 4px 8px; border-radius: 999px;
+  }
+  .card h4 { margin: 8px 0 4px; font-size: 1.05rem; }
+  .card .when { font-size: 0.78rem; color: var(--muted); margin-bottom: 8px; }
+  .card .sum { font-size: 0.88rem; color: var(--muted); line-height: 1.4; margin: 0 0 10px; }
+  .pills { display: flex; flex-wrap: wrap; gap: 6px; margin-bottom: 10px; }
+  .pill {
+    font-size: 0.72rem; background: #e8ecf0; color: var(--muted);
+    padding: 4px 8px; border-radius: 999px;
+  }
+  .player {
+    display: flex; align-items: center; gap: 10px;
+    background: #1c2228; color: #fff; border-radius: 12px;
+    padding: 10px 12px; margin: 8px 0 10px; font-size: 0.75rem;
+  }
+  .player .play {
+    width: 28px; height: 28px; border-radius: 50%; background: #fff; color: #1c2228;
+    display: grid; place-items: center; font-size: 0.7rem; flex: none;
+  }
+  .player .bar { flex: 1; height: 3px; background: #3a434c; border-radius: 2px; overflow: hidden; }
+  .player .bar i { display: block; width: 28%; height: 100%; background: #7dffa8; font-style: normal; }
+  .row-actions { display: flex; gap: 8px; flex-wrap: wrap; align-items: center; }
+  .row-actions .btn { padding: 8px 12px; font-size: 0.8rem; }
+  .row-actions .btn.secondary { background: #d5dade; color: var(--ink); }
+
+  .cal-grid {
+    display: grid; grid-template-columns: repeat(7, 1fr); gap: 6px; margin: 12px 0 16px;
+  }
+  .cal-grid .dow {
+    text-align: center; font-size: 0.65rem; color: var(--muted);
+    letter-spacing: 0.06em; text-transform: uppercase;
+  }
+  .day {
+    aspect-ratio: 1; border-radius: 12px; background: #dde3e8;
+    display: flex; flex-direction: column; align-items: center; justify-content: center;
+    font-size: 0.85rem; font-weight: 600; cursor: pointer; border: 2px solid transparent;
+    position: relative;
+  }
+  .day.muted { opacity: 0.35; }
+  .day.sel { border-color: var(--accent); background: var(--paper); }
+  .day .dot {
+    width: 4px; height: 4px; border-radius: 50%; background: var(--accent);
+    position: absolute; bottom: 6px;
+  }
+  .cal-head {
+    display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 8px;
+    margin-bottom: 8px;
+  }
+  .cal-head .navb {
+    display: flex; flex-wrap: wrap; gap: 6px; align-items: center;
+  }
+  .iconbtn {
+    width: 36px; height: 36px; border-radius: 10px; border: 1px solid var(--line);
+    background: var(--paper); cursor: pointer; font: inherit;
+  }
+
+  .dock {
+    position: absolute; left: 10px; right: 10px; bottom: 12px;
+    height: 56px; border-radius: 999px;
+    background: rgba(28,34,40,0.94);
+    display: flex; flex-wrap: nowrap; align-items: center;
+    justify-content: space-evenly; padding: 0 6px;
+    backdrop-filter: blur(8px); overflow: hidden; box-sizing: border-box;
+  }
+  .dock button {
+    border: 0; background: transparent; color: #9aa3ad;
+    flex: 0 0 auto; width: 36px; height: 36px; border-radius: 50%;
+    cursor: pointer; font-size: 1rem; font-weight: 700; line-height: 1;
+    padding: 0; margin: 0; -webkit-appearance: none; appearance: none;
+  }
+  .dock button.on {
+    background: var(--accent); color: #fff;
+  }
+
+  .detail-back {
+    border: 0; background: transparent; font: inherit; color: var(--muted);
+    padding: 0; margin-bottom: 8px; cursor: pointer;
+  }
+  .due-chip {
+    display: inline-flex; gap: 8px; align-items: center;
+    background: var(--accent-soft); color: var(--accent);
+    border-radius: 10px; padding: 8px 12px; font-size: 0.82rem; font-weight: 600;
+    margin: 8px 0 12px;
+  }
+  .facts {
+    background: #eef2f5; border-radius: 12px; padding: 10px 12px;
+    font-size: 0.85rem; margin-bottom: 10px; line-height: 1.45;
+  }
+  .facts b { display: block; font-size: 0.68rem; letter-spacing: 0.1em;
+    text-transform: uppercase; color: var(--muted); margin-bottom: 4px; }
+
+  .ask-reply {
+    background: var(--paper); border: 1px solid var(--line);
+    border-radius: 16px; padding: 14px; margin-top: 10px;
+    font-size: 0.92rem; line-height: 1.45;
+  }
+  .desktop-hint {
+    text-align: center; font-size: 0.75rem; color: #5c6570; margin-top: 10px;
+  }
+  .tabs-desktop {
+    display: none; gap: 6px; flex-wrap: wrap; margin-bottom: 12px;
+  }
+  @media (min-width: 901px) {
+    .tabs-desktop { display: flex; }
+  }
+</style>
+</head>
+<body>
+<div class="stage">
+  <aside class="spec">
+    <h1>SKY Web</h1>
+    <p class="lead">手机原型，与固件 <code>net.cpp</code> / 桌面版功能对齐：一条录音仍是一条 Memory；日程用 <code>actions[{due,action}]</code> 展开成可勾选 occurrence。</p>
+    <p class="lead"><a href="./sky_web_desktop.html" style="color:var(--accent);font-weight:700">打开电脑浏览器宽屏版 →</a></p>
+
+    <h2>五页导航（与 live 同源）</h2>
+    <ul>
+      <li><b>Today</b>当日 calendar actions · Open/Done · 全部完成/未完成 · Open→due 升序→Done</li>
+      <li><b>Memories</b>统计 · 搜索 · All/Calendar/Todo/Note · 勾选批量删除 · 下载/删除</li>
+      <li><b>Tasks</b>全部日期的 calendar actions · Open/Done · 全部完成/未完成 · 同上排序</li>
+      <li><b>Calendar</b>月历圆点 = occurrence；Agenda <strong>每天显示 action</strong>（不是笔记标题）</li>
+      <li><b>Setup</b>Wi‑Fi 5 档 · API Key · Token · Storage · Battery（无 Export）</li>
+    </ul>
+
+    <h2>核心数据关系</h2>
+    <div class="flow">
+      <span><i>1</i> 设备录音 → ASR → LLM → kind + <b>actions[{due,action}]</b>（派生 dues[]）</span>
+      <span><i>2</i> Memory 卡 = 一条录音；Today/Tasks/Agenda 行 = 一条 occurrence</span>
+      <span><i>3</i> 「下周每日打卡」= 1 Memory + 10 actions；Agenda/Tasks 拆成 10 行，卡仍 1 张</span>
+      <span><i>4</i> Tick 写 <code>.done</code> 位掩码；Forget 删卡上文件</span>
+    </div>
+
+    <h2>与截图的差异（有意为之）</h2>
+    <ul>
+      <li><b>品牌</b>sky，纸色 + 墨绿</li>
+      <li><b>Today</b>只列当日 calendar actions，不拆 schedule / todos 两块</li>
+      <li><b>多日日程</b>Memories 仍 1 卡；Agenda/Tasks 按 occurrence 分行</li>
+      <li><b>烧录前</b>先点右侧确认；确认后改 <code>net.cpp</code> 上机</li>
+    </ul>
+  </aside>
+
+  <div class="phone-wrap">
+    <div class="tabs-desktop">
+      <button class="chip on" data-go="today">Today</button>
+      <button class="chip" data-go="memories">Memories</button>
+      <button class="chip" data-go="tasks">Tasks</button>
+      <button class="chip" data-go="calendar">Calendar</button>
+      <button class="chip" data-go="setup">Setup</button>
+    </div>
+    <div class="phone" id="phone">
+      <div class="notch"><span></span></div>
+      <div class="screen">
+
+        <!-- TODAY — calendar actions due today; Open first, timed asc, Done last -->
+        <section class="view on" id="v-today">
+          <h2 class="title">Today.</h2>
+          <div class="status">99% free · 48 memories · 192.168.3.180</div>
+
+          <div class="panel mem today-list" id="today-list">
+            <div class="label">Today</div>
+            <div style="display:flex;gap:6px;flex-wrap:wrap;margin-bottom:10px">
+              <button type="button" class="btn sm" data-today-all="done">全部完成</button>
+              <button type="button" class="btn ghost sm" data-today-all="open">全部未完成</button>
+            </div>
+            <div class="task-row">
+              <div class="check" data-today-check></div>
+              <div style="flex:1"><div class="t">参加下午 3 点的会议</div><div class="m">15 Nov 2026, 15:30 · Memory #会议</div></div>
+              <span class="tag-open" data-today-status>Open</span>
+            </div>
+            <div class="task-row">
+              <div class="check" data-today-check></div>
+              <div style="flex:1"><div class="t">前往车站乘车</div><div class="m">15 Nov 2026, 17:40 · Memory #高铁</div></div>
+              <span class="tag-open" data-today-status>Open</span>
+            </div>
+          </div>
+
+        </section>
+
+        <!-- MEMORIES -->
+        <section class="view" id="v-memories">
+          <h2 class="title">Memories.</h2>
+          <div class="stats" id="mem-stats">
+            <div class="stat s1"><b data-stat="all">6</b><span>Memories</span></div>
+            <div class="stat s2"><b data-stat="calendar">3</b><span>Calendar</span></div>
+            <div class="stat s3"><b data-stat="todo">2</b><span>Todos</span></div>
+            <div class="stat s4"><b data-stat="note">1</b><span>Notes</span></div>
+          </div>
+          <input class="search" id="mem-search" type="search" placeholder="搜索记忆…" autocomplete="off">
+          <div class="filters" id="mem-filters">
+            <button type="button" class="chip on" data-kind="all">All</button>
+            <button type="button" class="chip" data-kind="calendar">Calendar</button>
+            <button type="button" class="chip" data-kind="todo">Todo</button>
+            <button type="button" class="chip" data-kind="note">Note</button>
+          </div>
+          <div class="mem-batch">
+            <button type="button" class="btn secondary" id="mem-select-visible">全选当前</button>
+            <button type="button" class="btn secondary" id="mem-clear-sel">取消选择</button>
+            <button type="button" class="btn danger" id="mem-batch-del" title="删除已选卡片对应的音频与文件">批量删除</button>
+            <span class="mem-sel-count" id="mem-sel-count">已选 0</span>
+          </div>
+          <article class="card" data-kind="calendar">
+            <div class="top"><label class="mem-pick"><input type="checkbox" data-mem-pick></label><span class="id">#014 · calendar</span></div>
+            <h4>下周远程打卡安排</h4>
+            <div class="when">15 Nov 2026, 13:47</div>
+            <p class="sum">下周一至周五每天上午 7:30 和下午 5:30 远程打卡。周末无需打卡。</p>
+            <div class="due-chip">10 times · 16 Nov 07:30 → 20 Nov 17:30</div>
+            <div class="topics"><span class="topic">工作</span><span class="topic">考勤</span></div>
+            <div class="facts"><b>Remembered</b>打卡时间为工作日（周一至周五）的上午 7:30 和下午 5:30。<br>周末无需打卡。</div>
+            <div class="label" style="font-size:0.68rem;letter-spacing:.12em;text-transform:uppercase;color:var(--muted);margin:8px 0 6px">Actions</div>
+            <ul class="action-list">
+              <li><span class="action-due">16 Nov, 07:30</span> · 上午 7:30 远程打卡</li>
+              <li><span class="action-due">16 Nov, 17:30</span> · 下午 5:30 远程打卡</li>
+              <li style="color:var(--muted)">… 共 10 条 occurrence（周一至周五）</li>
+            </ul>
+            <div class="player"><div class="play">▶</div><div class="bar"><i></i></div><span>00:04</span></div>
+            <div class="row-actions">
+              <button type="button" class="btn sm">下载txt</button>
+              <button type="button" class="btn secondary sm">下载wav</button>
+              <button type="button" class="btn danger sm" data-mem-del title="删除对应音频与文件">删除</button>
+            </div>
+          </article>
+          <article class="card" data-kind="todo">
+            <div class="top"><label class="mem-pick"><input type="checkbox" data-mem-pick></label><span class="id">#007 · todo</span></div>
+            <h4>买 M4 螺丝及支付提示</h4>
+            <div class="when">Due 15 Nov 2026</div>
+            <p class="sum">去五金店买 M4 螺丝；该店只收现金。</p>
+            <div class="topics"><span class="topic">购物</span><span class="topic">五金</span></div>
+            <div class="facts"><b>Remember</b>上次那家五金店只收现金</div>
+            <div class="label" style="font-size:0.68rem;letter-spacing:.12em;text-transform:uppercase;color:var(--muted);margin:8px 0 6px">Actions</div>
+            <ul class="action-list"><li>去五金店买 M4 螺丝</li></ul>
+            <div class="player"><div class="play">▶</div><div class="bar"><i></i></div><span>00:03</span></div>
+            <div class="row-actions">
+              <button type="button" class="btn sm">下载txt</button>
+              <button type="button" class="btn secondary sm">下载wav</button>
+              <button type="button" class="btn danger sm" data-mem-del title="删除对应音频与文件">删除</button>
+            </div>
+          </article>
+          <article class="card" data-kind="note">
+            <div class="top"><label class="mem-pick"><input type="checkbox" data-mem-pick></label><span class="id">#note014 · note</span></div>
+            <h4>联想大客户咨询热线</h4>
+            <div class="when">参考笔记</div>
+            <p class="sum">记录联想大客户的官方咨询热线号码。</p>
+            <div class="facts"><b>Remember</b>联想大客户的咨询热线是 8008302299。</div>
+            <div class="player"><div class="play">▶</div><div class="bar"><i></i></div><span>00:02</span></div>
+            <div class="row-actions">
+              <button type="button" class="btn sm">下载txt</button>
+              <button type="button" class="btn secondary sm">下载wav</button>
+              <button type="button" class="btn danger sm" data-mem-del title="删除对应音频与文件">删除</button>
+            </div>
+          </article>
+          <article class="card" data-kind="calendar">
+            <div class="top"><label class="mem-pick"><input type="checkbox" data-mem-pick></label><span class="id">#高铁 · calendar</span></div>
+            <h4>17:40 高铁行程</h4>
+            <div class="when">Due 15 Nov 2026, 17:40</div>
+            <p class="sum">今天下午 17:40 需要乘坐高铁出行。</p>
+            <div class="topics"><span class="topic">出行</span></div>
+            <div class="label" style="font-size:0.68rem;letter-spacing:.12em;text-transform:uppercase;color:var(--muted);margin:8px 0 6px">Actions</div>
+            <ul class="action-list"><li><span class="action-due">15 Nov, 17:40</span> · 前往车站乘车</li></ul>
+            <div class="player"><div class="play">▶</div><div class="bar"><i></i></div><span>00:03</span></div>
+            <div class="row-actions">
+              <button type="button" class="btn sm">下载txt</button>
+              <button type="button" class="btn secondary sm">下载wav</button>
+              <button type="button" class="btn danger sm" data-mem-del title="删除对应音频与文件">删除</button>
+            </div>
+          </article>
+          <article class="card" data-kind="todo">
+            <div class="top"><label class="mem-pick"><input type="checkbox" data-mem-pick></label><span class="id">#取快递 · todo</span></div>
+            <h4>取快递</h4>
+            <div class="when">Due 15 Nov 2026</div>
+            <p class="sum">今天去取快递。</p>
+            <div class="label" style="font-size:0.68rem;letter-spacing:.12em;text-transform:uppercase;color:var(--muted);margin:8px 0 6px">Actions</div>
+            <ul class="action-list"><li>取快递</li></ul>
+            <div class="player"><div class="play">▶</div><div class="bar"><i></i></div><span>00:02</span></div>
+            <div class="row-actions">
+              <button type="button" class="btn sm">下载txt</button>
+              <button type="button" class="btn secondary sm">下载wav</button>
+              <button type="button" class="btn danger sm" data-mem-del title="删除对应音频与文件">删除</button>
+            </div>
+          </article>
+          <article class="card" data-kind="calendar">
+            <div class="top"><label class="mem-pick"><input type="checkbox" data-mem-pick></label><span class="id">#会议 · calendar</span></div>
+            <h4>明天下午开会</h4>
+            <div class="when">Due 15 Nov 2026, 15:30</div>
+            <p class="sum">下午参加会议。</p>
+            <div class="label" style="font-size:0.68rem;letter-spacing:.12em;text-transform:uppercase;color:var(--muted);margin:8px 0 6px">Actions</div>
+            <ul class="action-list"><li><span class="action-due">15 Nov, 15:30</span> · 参加下午 3 点的会议</li></ul>
+            <div class="player"><div class="play">▶</div><div class="bar"><i></i></div><span>00:02</span></div>
+            <div class="row-actions">
+              <button type="button" class="btn sm">下载txt</button>
+              <button type="button" class="btn secondary sm">下载wav</button>
+              <button type="button" class="btn danger sm" data-mem-del title="删除对应音频与文件">删除</button>
+            </div>
+          </article>
+        </section>
+
+        <!-- TASKS — all calendar actions; Open→due asc→Done; bulk like Today -->
+        <section class="view" id="v-tasks">
+          <h2 class="title">Tasks.</h2>
+          <div class="status">5 open · 6 total</div>
+          <div class="panel mem today-list" id="task-list">
+            <div class="label">Calendar</div>
+            <div style="display:flex;gap:6px;flex-wrap:wrap;margin-bottom:10px">
+              <button type="button" class="btn sm" data-task-all="done">全部完成</button>
+              <button type="button" class="btn ghost sm" data-task-all="open">全部未完成</button>
+            </div>
+            <div class="task-row">
+              <div class="check" data-task-check></div>
+              <div style="flex:1"><div class="t">参加下午 3 点的会议</div><div class="m">15 Nov 2026, 15:30 · Memory #会议</div></div>
+              <span class="tag-open" data-task-status>Open</span>
+            </div>
+            <div class="task-row">
+              <div class="check" data-task-check></div>
+              <div style="flex:1"><div class="t">前往车站乘车</div><div class="m">15 Nov 2026, 17:40 · Memory #高铁</div></div>
+              <span class="tag-open" data-task-status>Open</span>
+            </div>
+            <div class="task-row">
+              <div class="check" data-task-check></div>
+              <div style="flex:1"><div class="t">上午 7:30 远程打卡</div><div class="m">16 Nov 2026, 07:30 · Memory #014</div></div>
+              <span class="tag-open" data-task-status>Open</span>
+            </div>
+            <div class="task-row">
+              <div class="check" data-task-check></div>
+              <div style="flex:1"><div class="t">下午 5:30 远程打卡</div><div class="m">16 Nov 2026, 17:30 · Memory #014</div></div>
+              <span class="tag-open" data-task-status>Open</span>
+            </div>
+            <div class="task-row">
+              <div class="check" data-task-check></div>
+              <div style="flex:1"><div class="t">上午 7:30 远程打卡</div><div class="m">17 Nov 2026, 07:30 · Memory #014</div></div>
+              <span class="tag-open" data-task-status>Open</span>
+            </div>
+            <div class="task-row" style="opacity:.55">
+              <div class="check on" data-task-check></div>
+              <div style="flex:1"><div class="t">下午 5:30 远程打卡</div><div class="m">17 Nov 2026, 17:30 · Memory #014</div></div>
+              <span class="tag-done" data-task-status>Done</span>
+            </div>
+          </div>
+        </section>
+
+        <!-- CALENDAR -->
+        <section class="view" id="v-calendar">
+          <div class="eyebrow">Appointments and dated tasks</div>
+          <div class="cal-head">
+            <h2 class="title" style="margin:0">Calendar.</h2>
+            <div class="navb">
+              <button type="button" class="iconbtn">‹</button>
+              <button type="button" class="btn ghost sm">November 2026</button>
+              <button type="button" class="iconbtn">›</button>
+              <button type="button" class="btn sm" id="jumpToday">Today</button>
+            </div>
+          </div>
+          <div class="cal-grid" id="calGrid"></div>
+          <div class="eyebrow">Agenda</div>
+          <h3 style="font-family:Instrument Serif,serif;font-weight:400;font-size:1.4rem;margin:4px 0 12px" id="agendaTitle">Sun 15 Nov</h3>
+          <div id="agendaList"></div>
+        </section>
+
+        <!-- SETUP -->
+        <section class="view" id="v-setup">
+          <div class="eyebrow">Device</div>
+          <h2 class="title">Setup.</h2>
+          <p style="color:var(--muted);font-size:0.88rem;line-height:1.45;margin:0 0 14px">与墨水屏 Settings / 桌面版 Setup 同源：网络档位、API Key、访问 Token。</p>
+          <div class="panel mem">
+            <div class="label">Network · 5 slots</div>
+            <h3 style="font-size:1.2rem">Wi‑Fi profiles</h3>
+            <p>固定 5 个档位；可编辑、切换、清除。设备离线时仍可通过 AP 打开本页。</p>
+            <div class="wifi-slots" aria-label="5 个 Wi‑Fi 档位">
+              <div class="wifi-slot on">
+                <span class="slot-n">1</span>
+                <div class="slot-body">
+                  <div class="slot-ssid">Home</div>
+                  <div class="slot-meta">当前连接 · 已保存密码</div>
+                </div>
+                <div class="slot-act">
+                  <button type="button" class="btn secondary sm">编辑</button>
+                  <button type="button" class="btn danger sm">清除</button>
+                </div>
+              </div>
+              <div class="wifi-slot">
+                <span class="slot-n">2</span>
+                <div class="slot-body">
+                  <div class="slot-ssid">Office</div>
+                  <div class="slot-meta">已保存 · 点选切换</div>
+                </div>
+                <div class="slot-act">
+                  <button type="button" class="btn secondary sm">切换</button>
+                  <button type="button" class="btn danger sm">清除</button>
+                </div>
+              </div>
+              <div class="wifi-slot empty">
+                <span class="slot-n">3</span>
+                <div class="slot-body">
+                  <div class="slot-ssid">空档</div>
+                  <div class="slot-meta">未配置</div>
+                </div>
+                <div class="slot-act"><button type="button" class="btn sm">配置</button></div>
+              </div>
+              <div class="wifi-slot empty">
+                <span class="slot-n">4</span>
+                <div class="slot-body">
+                  <div class="slot-ssid">空档</div>
+                  <div class="slot-meta">未配置</div>
+                </div>
+                <div class="slot-act"><button type="button" class="btn sm">配置</button></div>
+              </div>
+              <div class="wifi-slot empty">
+                <span class="slot-n">5</span>
+                <div class="slot-body">
+                  <div class="slot-ssid">空档</div>
+                  <div class="slot-meta">未配置</div>
+                </div>
+                <div class="slot-act"><button type="button" class="btn sm">配置</button></div>
+              </div>
+            </div>
+          </div>
+          <div class="panel mem">
+            <div class="label">Cloud</div>
+            <h3 style="font-size:1.2rem">API key</h3>
+            <p>归档用 DashScope；可在此覆盖编译进固件的 key。</p>
+            <input class="field" type="password" value="••••••••••••" />
+            <button type="button" class="btn ghost block">Update key</button>
+          </div>
+          <div class="panel mem">
+            <div class="label">Access</div>
+            <h3 style="font-size:1.2rem">Access token</h3>
+            <p>墨水屏显示的 <code>?t=</code>；首次打开写入 Cookie。</p>
+            <input class="field" readonly value="78741cd55cfd06f8" />
+            <button type="button" class="btn ghost block">Rotate token</button>
+          </div>
+          <div class="panel mem">
+            <div class="label">Device</div>
+            <h3 style="font-size:1.2rem">Storage</h3>
+            <p>SD 余量与记忆数量；删除会清掉卡上对应文件。</p>
+            <div class="pill-soft">99% free · 48 memories</div>
+          </div>
+          <div class="panel mem">
+            <div class="label">Device</div>
+            <h3 style="font-size:1.2rem">Battery</h3>
+            <p>与墨水屏 Settings 同源：单节锂电池，3.3–4.2 V 估算。</p>
+            <div class="pill-soft">72% · 3.95 V</div>
+          </div>
+        </section>
+
+      </div>
+
+      <nav class="dock" aria-label="Primary">
+        <button class="on" title="Today" data-go="today">⌂</button>
+        <button title="Memories" data-go="memories">☰</button>
+        <button title="Tasks" data-go="tasks">✓</button>
+        <button title="Calendar" data-go="calendar">▦</button>
+        <button title="Setup" data-go="setup">⚙</button>
+        <button type="button" class="tool" id="reloadBtn" title="刷新" aria-label="刷新">↻</button>
+        <button type="button" class="tool" id="fsBtn" title="全屏" aria-label="全屏">⛶</button>
+      </nav>
+    </div>
+    <p class="desktop-hint">与 live / 桌面版功能对齐 · 底栏切换 · Agenda=action · Tasks 批量勾选</p>
+  </div>
+</div>
+
+<script>
+  const views = ["today","memories","tasks","calendar","setup"];
+  function show(name) {
+    views.forEach(v => {
+      const el = document.getElementById("v-" + v);
+      if (el) el.classList.toggle("on", v === name);
+    });
+    document.querySelectorAll(".dock button[data-go]").forEach(b => {
+      b.classList.toggle("on", b.dataset.go === name);
+    });
+    document.querySelectorAll(".tabs-desktop .chip").forEach(b => {
+      b.classList.toggle("on", b.dataset.go === name);
+    });
+    const sc = document.querySelector(".screen");
+    if (sc) sc.scrollTop = 0;
+  }
+  function isFs() {
+    return !!(document.fullscreenElement || document.webkitFullscreenElement);
+  }
+  function syncFsBtn() {
+    const b = document.getElementById("fsBtn");
+    if (!b) return;
+    const on = isFs();
+    b.classList.toggle("on", on);
+    b.title = on ? "退出全屏" : "全屏";
+    b.setAttribute("aria-label", b.title);
+  }
+  function toggleFs() {
+    const root = document.documentElement;
+    if (isFs()) {
+      const x = document.exitFullscreen || document.webkitExitFullscreen;
+      if (x) x.call(document);
+      syncFsBtn();
+      return;
+    }
+    const req = root.requestFullscreen || root.webkitRequestFullscreen;
+    if (!req) {
+      alert("此浏览器不支持全屏。iPhone 可用「分享 → 添加到主屏幕」隐藏地址栏。");
+      return;
+    }
+    const p = req.call(root, { navigationUI: "hide" });
+    if (p && p.then) p.then(syncFsBtn).catch(() => {
+      alert("无法进入全屏。iPhone 请用「分享 → 添加到主屏幕」。");
+    });
+    else syncFsBtn();
+  }
+  const fsBtn = document.getElementById("fsBtn");
+  if (fsBtn) fsBtn.addEventListener("click", (e) => { e.preventDefault(); toggleFs(); });
+  document.addEventListener("fullscreenchange", syncFsBtn);
+  document.addEventListener("webkitfullscreenchange", syncFsBtn);
+  function reloadNow() {
+    const on = document.querySelector(".dock button[data-go].on");
+    const name = on && on.dataset.go ? on.dataset.go : "today";
+    const u = new URL(location.href);
+    u.searchParams.set("v", name);
+    u.searchParams.set("_", String(Date.now()));
+    u.hash = "";
+    location.replace(u.toString());
+  }
+  const reloadBtn = document.getElementById("reloadBtn");
+  if (reloadBtn) reloadBtn.addEventListener("click", (e) => { e.preventDefault(); reloadNow(); });
+  document.querySelectorAll("[data-go]").forEach(el => {
+    el.addEventListener("click", (e) => {
+      if (e.target.closest(".mem-pick, [data-mem-pick], [data-mem-del], .btn, .mem-batch")) return;
+      if (el.matches(".btn.danger, .btn.secondary, .btn") && !el.dataset.go) return;
+      const go = el.dataset.go;
+      if (!go) return;
+      e.preventDefault();
+      show(go);
+    });
+  });
+  document.querySelectorAll("[data-toggle]").forEach(el => {
+    el.addEventListener("click", (e) => {
+      e.stopPropagation();
+      el.classList.toggle("on");
+    });
+  });
+  let memKind = "all";
+  function memCards() {
+    return [...document.querySelectorAll("#v-memories .card[data-kind]")];
+  }
+  function updateMemStats() {
+    const cards = memCards();
+    const count = (k) => k === "all" ? cards.length : cards.filter(c => c.dataset.kind === k).length;
+    document.querySelectorAll("#mem-stats [data-stat]").forEach(el => {
+      el.textContent = String(count(el.dataset.stat));
+    });
+  }
+  function updateMemSelCount() {
+    const n = memCards().filter(c => c.querySelector("[data-mem-pick]")?.checked).length;
+    const el = document.getElementById("mem-sel-count");
+    if (el) el.textContent = "已选 " + n;
+    memCards().forEach(c => {
+      c.classList.toggle("selected", !!c.querySelector("[data-mem-pick]")?.checked);
+    });
+  }
+  function filterMemories(kind) {
+    if (kind) memKind = kind;
+    document.querySelectorAll("#mem-filters .chip").forEach(b => {
+      b.classList.toggle("on", b.dataset.kind === memKind);
+    });
+    const q = (document.getElementById("mem-search").value || "").trim().toLowerCase();
+    memCards().forEach(card => {
+      const kindOk = memKind === "all" || card.dataset.kind === memKind;
+      const textOk = !q || card.textContent.toLowerCase().includes(q);
+      card.style.display = (kindOk && textOk) ? "" : "none";
+    });
+    updateMemSelCount();
+  }
+  function deleteMemCards(cards) {
+    if (!cards.length) return;
+    if (!confirm("删除 " + cards.length + " 条记忆？将移除对应音频与文件。")) return;
+    cards.forEach(c => c.remove());
+    updateMemSelCount();
+    updateMemStats();
+  }
+  updateMemStats();
+  document.querySelectorAll("#mem-filters .chip").forEach(btn => {
+    btn.addEventListener("click", (e) => {
+      e.stopPropagation();
+      filterMemories(btn.dataset.kind);
+    });
+  });
+  document.getElementById("mem-search").addEventListener("input", (e) => {
+    e.stopPropagation();
+    filterMemories();
+  });
+  document.getElementById("v-memories").addEventListener("change", e => {
+    if (e.target.matches("[data-mem-pick]")) updateMemSelCount();
+  });
+  document.getElementById("v-memories").addEventListener("click", e => {
+    if (e.target.closest(".mem-pick, [data-mem-pick]")) {
+      e.stopPropagation();
+      return;
+    }
+    const del = e.target.closest("[data-mem-del]");
+    if (del) {
+      e.preventDefault();
+      e.stopPropagation();
+      deleteMemCards([del.closest(".card")]);
+    }
+  });
+  document.getElementById("mem-select-visible").addEventListener("click", (e) => {
+    e.stopPropagation();
+    memCards().forEach(c => {
+      const box = c.querySelector("[data-mem-pick]");
+      if (box) box.checked = c.style.display !== "none";
+    });
+    updateMemSelCount();
+  });
+  document.getElementById("mem-clear-sel").addEventListener("click", (e) => {
+    e.stopPropagation();
+    memCards().forEach(c => {
+      const box = c.querySelector("[data-mem-pick]");
+      if (box) box.checked = false;
+    });
+    updateMemSelCount();
+  });
+  document.getElementById("mem-batch-del").addEventListener("click", (e) => {
+    e.stopPropagation();
+    deleteMemCards(memCards().filter(c => c.querySelector("[data-mem-pick]")?.checked));
+  });
+  function setTickRow(row, done, checkSel, statusSel) {
+    const check = row.querySelector(checkSel);
+    const status = row.querySelector(statusSel);
+    if (!check || !status) return;
+    check.classList.toggle("on", done);
+    row.style.opacity = done ? "0.55" : "";
+    status.textContent = done ? "Done" : "Open";
+    status.className = done ? "tag-done" : "tag-open";
+  }
+  document.querySelectorAll("#today-list [data-today-check]").forEach(check => {
+    check.addEventListener("click", (e) => {
+      e.stopPropagation();
+      const row = check.closest(".task-row");
+      setTickRow(row, !check.classList.contains("on"), "[data-today-check]", "[data-today-status]");
+    });
+  });
+  document.querySelectorAll("[data-today-all]").forEach(btn => {
+    btn.addEventListener("click", () => {
+      const done = btn.dataset.todayAll === "done";
+      document.querySelectorAll("#today-list .task-row").forEach(row =>
+        setTickRow(row, done, "[data-today-check]", "[data-today-status]"));
+    });
+  });
+  document.querySelectorAll("#task-list [data-task-check]").forEach(check => {
+    check.addEventListener("click", (e) => {
+      e.stopPropagation();
+      const row = check.closest(".task-row");
+      setTickRow(row, !check.classList.contains("on"), "[data-task-check]", "[data-task-status]");
+    });
+  });
+  document.querySelectorAll("[data-task-all]").forEach(btn => {
+    btn.addEventListener("click", () => {
+      const done = btn.dataset.taskAll === "done";
+      document.querySelectorAll("#task-list .task-row").forEach(row =>
+        setTickRow(row, done, "[data-task-check]", "[data-task-status]"));
+    });
+  });
+
+  // Calendar grid Nov 2026 (Sun=0): Nov 1 = Sunday
+  const grid = document.getElementById("calGrid");
+  const dows = ["Su","Mo","Tu","We","Th","Fr","Sa"];
+  dows.forEach(d => {
+    const s = document.createElement("div");
+    s.className = "dow"; s.textContent = d; grid.appendChild(s);
+  });
+  // days with events (demo) — Agenda shows action text per occurrence
+  const marked = new Set([15,16,17,18,19,20]);
+  let selected = 15;
+  const punch = (day) => [
+    { t: "07:30", title: "上午 7:30 远程打卡", meta: "Memory #014", tag: "考勤" },
+    { t: "17:30", title: "下午 5:30 远程打卡", meta: "Memory #014", tag: "考勤" },
+  ];
+  const agenda = {
+    15: [
+      { t: "15:30", title: "参加下午 3 点的会议", meta: "Memory #会议", tag: "会议" },
+      { t: "17:40", title: "前往车站乘车", meta: "Memory #高铁", tag: "行程" },
+    ],
+    16: punch(16),
+    17: punch(17),
+    18: punch(18),
+    19: punch(19),
+    20: punch(20),
+  };
+  function renderAgenda() {
+    const names = ["Sun","Mon","Tue","Wed","Thu","Fri","Sat"];
+    const dow = new Date(2026, 10, selected).getDay();
+    document.getElementById("agendaTitle").textContent = `${names[dow]} ${selected} Nov`;
+    const list = document.getElementById("agendaList");
+    const rows = agenda[selected] || [];
+    if (!rows.length) {
+      list.innerHTML = "<p style='color:var(--muted);font-size:0.9rem'>这一天没有带日期的安排。</p>";
+      return;
+    }
+    list.innerHTML = rows.map(r => `
+      <div class="agenda-row">
+        <div style="min-width:52px;font-size:0.72rem;color:var(--muted);padding-top:2px">${r.t}</div>
+        <div style="flex:1"><div class="t" style="font-weight:700">${r.title}</div><div class="m">${r.meta}</div></div>
+        <span class="badge">${r.tag}</span>
+      </div>`).join("");
+  }
+  for (let d = 1; d <= 30; d++) {
+    const cell = document.createElement("div");
+    cell.className = "day" + (d === selected ? " sel" : "");
+    cell.appendChild(document.createTextNode(String(d)));
+    if (marked.has(d)) {
+      const dot = document.createElement("span");
+      dot.className = "dot";
+      cell.appendChild(dot);
+    }
+    cell.addEventListener("click", () => {
+      selected = d;
+      grid.querySelectorAll(".day").forEach(x => x.classList.remove("sel"));
+      cell.classList.add("sel");
+      renderAgenda();
+    });
+    grid.appendChild(cell);
+  }
+  renderAgenda();
+  document.getElementById("jumpToday").addEventListener("click", () => {
+    selected = 15;
+    grid.querySelectorAll(".day").forEach(x => {
+      const n = parseInt(x.childNodes[0].textContent, 10);
+      x.classList.toggle("sel", n === 15);
+    });
+    renderAgenda();
+  });
+
+</script>
+</body>
+</html>
