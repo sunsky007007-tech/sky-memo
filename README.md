@@ -3,18 +3,38 @@
 Hold BOOT, speak, release. The audio goes to Alibaba Bailian, comes back as a
 transcript, gets classified into a calendar entry, a todo or a plain note, and
 all of it lands on the SD card. A local web page shows everything collected.
+Ask the device what it remembers — fixed gestures or hold-to-talk — and it
+answers from the notes on the card, then reads the reply aloud.
 
 ```
 BOOT held  ->  /fieldnote/pending/pendingNNN.wav
                  |
-                 +-> qwen-audio-3.1-asr-flash  ->  .txt        transcript
-                 +-> qwen3.7-plus              ->  .meta.json  structured fields
+                 +-> qwen3-asr-flash   ->  .txt        transcript
+                 +-> qwen3.7-plus      ->  .meta.json  structured fields
                  |
                  +-> filed as  calendarNNN / todoNNN / noteNNN
 ```
 
 Nothing is lost if the upload fails: the recording is staged under a stable
 `pending` name the moment the button is released, and the queue drains it later.
+
+## Keys
+
+Two keys only — BOOT (GPIO0) and PWR (GPIO18):
+
+| Gesture | Action |
+|---|---|
+| BOOT short | Move cursor / next item / next Ask page |
+| BOOT long | Home: record a note; elsewhere: go up |
+| BOOT double | Ask: what is due today |
+| PWR short | Enter / play / back / Settings AP toggle |
+| PWR double (Home) | Ask: what is coming in the next 7 days |
+| PWR long | Voice Ask: hold to speak a free-form question |
+| BOOT + PWR hold (~1.6 s) | Power off |
+
+Ask answers are grounded in on-device memory (catalog + matching note meta /
+transcripts), not a general web search. TTS synthesises the reply, caches the
+WAV on the card, then plays locally so Wi-Fi jitter does not interrupt speech.
 
 ## Files on the card
 
@@ -35,21 +55,24 @@ Nothing is lost if the upload fails: the recording is staged under a stable
 | `.meta.json` | parsed fields, this is what the UI reads |
 | `.done` | checkbox state for the note's actions, decimal bitmask |
 
-`meta.json` is written by the device after the LLM answers:
+`meta.json` is written by the device after the LLM answers. Schedule rows live
+in `actions:[{due,action},...]` (aligned `dues[]` / `actions[]` in RAM). Optional
+`rrule` / repeat objects drive recurring calendar hits without exploding every
+occurrence into the file.
 
 ```json
 {"title":"观看灯光秀","kind":"note","due":null,"someday":false,
  "summary":"记录即将前往观看灯光秀的活动。","topics":"娱乐, 活动",
- "actions":"","facts":"","created":"2026-11-14T18:52"}
+ "actions":[{"due":null,"action":""}],"facts":"","created":"2026-11-14T18:52"}
 ```
 
 - `kind` is `calendar` when a day or time was named, `todo` when there is
   something to do but no time, `note` otherwise.
-- `due` is `YYYY-MM-DD` for a day, or `YYYY-MM-DDTHH:MM` when a clock time was
-  actually spoken. The model is instructed not to invent one.
+- `due` / action dues are `YYYY-MM-DD` for a day, or `YYYY-MM-DDTHH:MM` when a
+  clock time was actually spoken. The model is instructed not to invent one.
 - `created` is when the recording was made, not when it was uploaded, so an
   offline note keeps its real timestamp.
-- `actions` and `facts` are newline-separated; `topics` is comma-separated.
+- `topics` is comma-separated; `facts` is newline-separated.
 
 ## Offline queue
 
@@ -71,10 +94,10 @@ key press and no page view the device deep-sleeps; the e-paper keeps its image
 because the panel rail is cut rather than left energised.
 
 - A key wake restores the page that was open, kept in RTC memory.
-- Pressing PWR while awake and idle does not sleep — the idle timer is the only
-  trigger, so a device sitting on a desk stays reachable.
-- Long PWR powers off, which is deliberate: it clears the saved page so the next
-  boot starts at the home screen.
+- Short PWR while awake does not sleep — the idle timer is the only trigger, so
+  a device sitting on a desk stays reachable.
+- BOOT + PWR together powers off on purpose: it clears the saved page so the
+  next boot starts at the home screen.
 
 ## Wi-Fi
 
@@ -86,13 +109,13 @@ While awake the station is rechecked on an interval, so a hotspot that comes bac
 is picked up without touching the device. If the driver returns from sleep with a
 zeroed MAC — which happens — the stack is torn down and rebuilt automatically.
 
-To add a network with no working connection, hold PWR on the Settings page to
-start the `FieldNote` access point (password `fieldnote`), join it, and open
+To add a network with no working connection, short-press PWR on the Settings page
+to start the `FieldNote` access point (password `fieldnote`), join it, and open
 `http://192.168.4.1`. The AP retires itself after five idle minutes.
 
 ## The local web page
 
-Everything on the card, at `http://<device-ip>/`:
+Everything on the card, at `http://<device-ip>/?t=<token>` (token on Settings):
 
 | Route | Purpose |
 |---|---|
@@ -105,7 +128,8 @@ Everything on the card, at `http://<device-ip>/`:
 | `/apikey` | replace the API key at runtime |
 
 The server is pumped during long blocking work — panel refresh, Wi-Fi scan,
-upload — so a page load does not wait out a 1.8 s repaint or a 20 s upload.
+upload — so a page load does not wait out a repaint or a long upload. During Ask
+TTS playback the web pump is paused so speech stays steady.
 
 ## Configure
 
@@ -114,10 +138,11 @@ overrides them:
 
 - `SKY_API_KEY` — Bailian / DashScope key (`sk-...`)
 - `SKY_API_BASE` — OpenAI-compatible base URL, or a workspace-scoped host
-- `SKY_ASR_URL` — the ASR endpoint, which must be the native DashScope path
+- `SKY_ASR_URL` — reserved native ASR URL (current build uses compatible-mode ASR)
 - `kNoteLang` — `"zh"`, `"en"`, or `""` to auto-detect
 - `kMaxNoteSeconds` — recording cap, 120 s
 - `kAsrChunkSeconds` — sync ASR slice length, 30 s (longer notes are chunked)
+- `kTtsModel` / `kTtsVoice` — Ask speech (`qwen3-tts-flash` / `Cherry`)
 
 The key is compiled into the firmware and can also be replaced at runtime from
 the web page, which stores it in NVS. Anyone who can read the flash image can
@@ -125,31 +150,30 @@ recover it, so use a key with a spending limit.
 
 ## Endpoints and limits
 
-ASR uses the **native** DashScope path, not the OpenAI-compatible one; the
-compatible API does not expose `qwen-audio-3.1-asr-flash`:
+ASR and LLM both use the OpenAI-compatible `/chat/completions` path:
 
 ```
-POST /api/v1/services/aigc/multimodal-generation/generation
+POST {SKY_API_BASE}/chat/completions
+  ASR model: qwen3-asr-flash
+  LLM model: qwen3.7-plus
 ```
 
-The reply nests the transcript in `output.text`. The device parses by bracket
-depth rather than key name, because `sentence.text` appears earlier in the body
-and matching on `"text"` alone picks up the wrong one.
+TTS uses DashScope multimodal-generation (`qwen3-tts-flash`): the API returns an
+OSS WAV URL; the device downloads that file to the card, then plays from SD.
 
-LLM uses `/chat/completions` with a strict JSON schema. `enable_thinking` is
-explicitly false: leaving it on measured 14.4 s for a short note against 4.3 s
-with it off.
+LLM filing uses a strict JSON schema. `enable_thinking` is explicitly false:
+leaving it on measured 14.4 s for a short note against 4.3 s with it off.
 
-A 120 s note is 3.8 MB of PCM. The ESP32-S3 has 512 KB of SRAM, so the body is
+A 120 s note is 3.8 MB of PCM. The ESP32-S3 has limited SRAM, so the body is
 streamed: `Base64WavBody` in `src/upload.cpp` reads the WAV from the card and
-encodes it a block at a time, peaking at a 384-byte staging buffer. Notes longer
-than `kAsrChunkSeconds` (30 s) are sliced on the card and transcribed one chunk
-at a time so each HTTP call stays under the ~65 s `HTTPClient` read timeout;
-notes that already fit in one chunk take the original single-call path.
+encodes it a block at a time. Notes longer than `kAsrChunkSeconds` (30 s) are
+sliced on the card and transcribed one chunk at a time so each HTTP call stays
+under the ~65 s `HTTPClient` read timeout.
 
 ## Build
 
 ```bash
+cp include/secrets.h.example include/secrets.h   # fill SKY_API_KEY, etc.
 pio run -e epaper154
 pio run -e epaper154 -t upload --upload-port /dev/cu.usbmodem21401
 pio device monitor
@@ -162,10 +186,11 @@ Line-oriented, mostly for inspecting the card without reflashing:
 ```
 l   list files              c <file>  dump a text file
 q   pending queue           r <base>  re-run ASR + LLM
-i   net info                ?         scan Wi-Fi
-k   probe password          j         reset Wi-Fi credentials
-t   display self-test       w / wr    clock / reset RTC
-z   idle sleep timeout      R         repaint
+A   Ask today (console)     i         net info
+?   scan Wi-Fi              k         probe password
+j   reset Wi-Fi credentials t         display self-test
+w / wr  clock / reset RTC   z         idle sleep timeout
+R   repaint
 ```
 
 ## Tests
@@ -179,9 +204,10 @@ done
 ```
 
 They cover the JSON parser, base64 encoder, CJK font table, file naming, date
-relativisation, action bitmask, queue ordering, Wi-Fi pool bookkeeping and
-layout geometry. There is also `tools/check_*_layout.py`, which computes the
-pixel bands of each screen and reports overlaps without flashing.
+relativisation, action bitmask, queue ordering, Wi-Fi pool bookkeeping, layout
+geometry, ASR chunking, and rrule expansion. `tools/check_*_layout.py` computes
+pixel bands without flashing; `tools/test_filing_cases.py` and the
+`device_filing_*.py` helpers exercise filing against a live device.
 
 ## Hardware
 
@@ -191,11 +217,10 @@ Two keys only — BOOT (GPIO0) and PWR (GPIO18). Pin map in `include/board.h`.
 
 ## Display notes
 
-The panel is driven with a full refresh always. A differential ("partial")
-mode was implemented and removed three times: the short-pulse waveform does not
-fully settle the pigment, so the controller's idea of what is on the glass drifts
-away from the glass itself and the image degrades into noise. Each refresh takes
-1.84 s. See the comment block in `src/epd.cpp` before attempting it again.
+Normal page flips use differential (mode 2) updates (~460 ms) plus a selective
+settle pass so whites firm up without a full-panel flash. A full refresh is
+reserved for rare cleanup after many differentials, or when the controller has
+no valid baseline (cold boot). See the comment block in `src/epd.cpp`.
 
 ## Copyright and third parties
 
@@ -210,6 +235,8 @@ etc.) keep their own licenses; required notices are collected in
 [`NOTICE`](NOTICE). Keep API keys out of git (`include/secrets.h` is ignored;
 use `include/secrets.h.example`).
 
-Chinese docs: [`docs/设计文档.md`](docs/设计文档.md),
+Chinese docs: [`docs/软件说明书.md`](docs/软件说明书.md) (system · usage · keys · UI),
+[`docs/设计文档.md`](docs/设计文档.md),
 [`docs/使用说明书.md`](docs/使用说明书.md),
-[`docs/测试用例设计.md`](docs/测试用例设计.md).
+[`docs/测试用例设计.md`](docs/测试用例设计.md),
+[`docs/回归测试用例.md`](docs/回归测试用例.md).
