@@ -20,8 +20,7 @@ week”.
 
 For layouts and behaviour, use:
 
-- [`docs/软件说明书.md`](../docs/软件说明书.md) — UI + keys + LLM
-- [`docs/设计文档.md`](../docs/设计文档.md) — architecture
+- [`docs/软件说明书.md`](../docs/软件说明书.md) — architecture · UI · keys · LLM（唯一中文主文档）
 - Host layout checks under `tools/check_*_layout.py` (keep in sync with `ui.cpp`)
 
 Re-capture device screenshots into `docs/evidence/` when doing a UI regression

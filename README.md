@@ -235,10 +235,9 @@ etc.) keep their own licenses; required notices are collected in
 [`NOTICE`](NOTICE). Keep API keys out of git (`include/secrets.h` is ignored;
 use `include/secrets.h.example`).
 
-Chinese docs: [`docs/软件说明书.md`](docs/软件说明书.md) (system · usage · keys · UI · LLM),
-[`docs/设计文档.md`](docs/设计文档.md),
-[`docs/使用说明书.md`](docs/使用说明书.md),
+Chinese docs: [`docs/软件说明书.md`](docs/软件说明书.md) (merged design + usage · keys · UI · LLM),
+[`docs/使用说明书.md`](docs/使用说明书.md) (short setup),
 [`docs/归档测试用例.md`](docs/归档测试用例.md),
 [`docs/测试用例设计.md`](docs/测试用例设计.md),
 [`docs/回归测试用例.md`](docs/回归测试用例.md).
-UI mockups under `design/` were removed; see [`design/README.md`](design/README.md).
+`docs/设计文档.md` redirects to the software manual. UI mockups: [`design/README.md`](design/README.md).
