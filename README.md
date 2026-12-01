@@ -240,4 +240,4 @@ Chinese docs: [`docs/软件说明书.md`](docs/软件说明书.md) (merged desig
 [`docs/归档测试用例.md`](docs/归档测试用例.md),
 [`docs/测试用例设计.md`](docs/测试用例设计.md),
 [`docs/回归测试用例.md`](docs/回归测试用例.md).
-`docs/设计文档.md` redirects to the software manual. UI mockups: [`design/README.md`](design/README.md).
+UI mockups: [`design/README.md`](design/README.md).
