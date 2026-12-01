@@ -13,7 +13,7 @@ class GFXcanvas1;
 enum class Page { Home, Menu, List, Record, Settings, Sync, Item, Ask };
 
 // Which home counter is highlighted, so PWR knows what to drill into. Set by
-// main.cpp before drawing; 0 = CALENDAR, 1 = TODO.
+// main.cpp before drawing; 0 = TASKS (today's calendar tasks), 1 = TODO.
 extern int homeRow;
 
 void uiDraw(GFXcanvas1 &c, Page page, int menuIndex, const char *status);

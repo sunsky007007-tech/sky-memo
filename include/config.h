@@ -56,7 +56,12 @@ static const char *kApiBase = SKY_API_BASE;
 static const char *kAsrUrl = SKY_ASR_URL;
 static const char *kNoteLang = "zh";
 
-static const char *kAsrModel = "qwen-audio-3.1-asr-flash";
+// ASR goes through OpenAI-compatible chat/completions (same host path as the
+// LLM). The native multimodal-generation URL started returning TLS
+// HTTPC_ERROR_CONNECTION_REFUSED on-device while compatible-mode still worked
+// (2026-11); Alibaba docs also note Beijing multimodal hosts moving off
+// dashscope.aliyuncs.com onto workspace-scoped maas hosts.
+static const char *kAsrModel = "qwen3-asr-flash";
 static const char *kLlmModel = "qwen3.7-plus";
 
 // Speech synthesis, used for reading an answer aloud.
@@ -85,10 +90,18 @@ static const char *kTtsVoice = "Cherry";
 // Measured round trips on a fast wired connection (2026-11, Beijing region):
 // 20 s audio took 23 s, 45 s took 56 s, 195 s took about 7 minutes, 205 s took
 // about 11 minutes. Latency grows faster than linearly, so audio duration is
-// the real budget. 60 s keeps a note near a minute of wall clock; longer notes
-// need qwen-audio-3.1-asr-flash-filetrans, which is async and needs a
-// publicly reachable URL.
-static const int kMaxNoteSeconds = 60;
+// the real budget per HTTP call.
+//
+// HTTPClient::setTimeout() takes a uint16_t (max 65535 ms) and is a socket
+// read timeout: while the synchronous ASR is thinking the server sends no bytes
+// at all, so it is effectively a hard wall-clock cap on one call. A 60 s note
+// needed >70 s and timed out every time. Notes longer than one call's budget
+// are split into kAsrChunkSeconds pieces in runAsr() and transcribed one by
+// one; a note that already fits in one chunk takes the original single-call
+// path unchanged. Going beyond kMaxNoteSeconds (or avoiding chunk billing)
+// needs the async filetrans endpoint plus a publicly reachable URL.
+static const int kAsrChunkSeconds = 30;
+static const int kMaxNoteSeconds = 120;
 
 // qwen-audio-3.1-asr-flash is DashScope-native only: it is NOT reachable
 // through the OpenAI-compatible /chat/completions path, and its reply nests
@@ -96,6 +109,7 @@ static const int kMaxNoteSeconds = 60;
 // The LLM below still uses the OpenAI-compatible path.
 #define SKY_ASR_NATIVE 1
 
-// Must exceed kMaxNoteSeconds comfortably, and stay under the uint16 ms cap
-// that HTTPClient::setTimeout imposes (65535).
-static const uint16_t kCloudTimeoutMs = 60000;
+// Per ASR/LLM HTTP call (one chunk). Must clear a kAsrChunkSeconds round trip
+// (~35 s) plus upload/TLS. HTTPClient::setTimeout() is uint16_t, so 65000 ms
+// is the practical ceiling; do not raise kAsrChunkSeconds without SSE/async.
+static const uint16_t kCloudTimeoutMs = 65000;

@@ -116,7 +116,8 @@ overrides them:
 - `SKY_API_BASE` — OpenAI-compatible base URL, or a workspace-scoped host
 - `SKY_ASR_URL` — the ASR endpoint, which must be the native DashScope path
 - `kNoteLang` — `"zh"`, `"en"`, or `""` to auto-detect
-- `kMaxNoteSeconds` — recording cap, 60 s
+- `kMaxNoteSeconds` — recording cap, 120 s
+- `kAsrChunkSeconds` — sync ASR slice length, 30 s (longer notes are chunked)
 
 The key is compiled into the firmware and can also be replaced at runtime from
 the web page, which stores it in NVS. Anyone who can read the flash image can
@@ -139,10 +140,12 @@ LLM uses `/chat/completions` with a strict JSON schema. `enable_thinking` is
 explicitly false: leaving it on measured 14.4 s for a short note against 4.3 s
 with it off.
 
-A 60 s note is 1.9 MB of PCM, 2.6 MB once base64-encoded. The ESP32-S3 has 512 KB
-of SRAM, so the body is streamed: `Base64WavBody` in `src/upload.cpp` reads the
-WAV from the card and encodes it a block at a time, peaking at a 384-byte
-staging buffer.
+A 120 s note is 3.8 MB of PCM. The ESP32-S3 has 512 KB of SRAM, so the body is
+streamed: `Base64WavBody` in `src/upload.cpp` reads the WAV from the card and
+encodes it a block at a time, peaking at a 384-byte staging buffer. Notes longer
+than `kAsrChunkSeconds` (30 s) are sliced on the card and transcribed one chunk
+at a time so each HTTP call stays under the ~65 s `HTTPClient` read timeout;
+notes that already fit in one chunk take the original single-call path.
 
 ## Build
 

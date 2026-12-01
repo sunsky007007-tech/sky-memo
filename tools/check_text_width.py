@@ -86,7 +86,7 @@ def main():
     cases = [
         ("home", "NOTE", "FreeSansBold9pt7b", "NOTE", 14, False),
         ("home", "TODAY", "FreeSansBold18pt7b", "TODAY", 14, False),
-        ("home", "CALENDAR", "FreeSans9pt7b", "CALENDAR", 18, False),
+        ("home", "TASKS", "FreeSans9pt7b", "TASKS", 18, False),
         ("home", "status line", None, "Queued offline", 14, False),
 
         ("menu", "title", "FreeSans9pt7b", "menu", 14, False),

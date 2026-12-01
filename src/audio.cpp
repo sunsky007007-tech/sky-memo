@@ -1,5 +1,6 @@
 #include "audio.h"
 #include "board.h"
+#include "config.h"
 #include <Arduino.h>
 #include <ESP_I2S.h>
 #include <SD_MMC.h>
@@ -60,7 +61,9 @@ static void put32(uint8_t *p, uint32_t v) {
 size_t audioRecordWhile(bool (*keepGoing)(), const char *path, int maxSeconds) {
     if (!ready || !keepGoing || !path) return 0;
     if (maxSeconds < 1) maxSeconds = 1;
-    if (maxSeconds > 220) maxSeconds = 220;
+    // Cap at the note budget. Longer audio is transcribed in kAsrChunkSeconds
+    // pieces; anything past kMaxNoteSeconds still cannot be filed today.
+    if (maxSeconds > kMaxNoteSeconds) maxSeconds = kMaxNoteSeconds;
     digitalWrite(PIN_PA, LOW);
 
     int16_t stereo[128];
@@ -91,7 +94,9 @@ size_t audioRecordWhile(bool (*keepGoing)(), const char *path, int maxSeconds) {
         for (int i = 0; i < 64; i++) {
             int32_t l = stereo[i * 2];
             int32_t r = stereo[i * 2 + 1];
-            int32_t s = l + r;
+            // Both channels carry the same mic signal: averaging preserves the
+            // level, adding doubles it and clips on anything but silence.
+            int32_t s = (l + r) / 2;
             if (s > 32767) s = 32767;
             if (s < -32768) s = -32768;
             mono[filled++] = (int16_t)s;
@@ -348,6 +353,28 @@ static bool audioSetRate(uint32_t rate) {
 //
 // The rate is restored before returning. Recording assumes 16 kHz and would
 // otherwise capture at the wrong pitch for the rest of the session.
+// Ask multi-part recite: amp stays on; codec rate restored only in End.
+static bool gSpeakSession = false;
+static uint32_t gSpeakRate = 16000;
+
+void audioSpeakSessionBegin() {
+    if (!ready) return;
+    gSpeakSession = true;
+    gSpeakRate = 16000;
+    digitalWrite(PIN_PA, HIGH);
+    delay(60);
+}
+
+void audioSpeakSessionEnd() {
+    delay(40);
+    digitalWrite(PIN_PA, LOW);
+    if (gSpeakRate != 16000) {
+        audioSetRate(16000);
+        gSpeakRate = 16000;
+    }
+    gSpeakSession = false;
+}
+
 // Shared body. `forceRate` of 0 means "use the file's own rate".
 static int playWavCore(const char *path, uint32_t forceRate) {
     if (!ready || !path || !path[0]) return 0;
@@ -370,17 +397,21 @@ static int playWavCore(const char *path, uint32_t forceRate) {
         return 0;
     }
 
-    const bool rateChanged = (playRate != 16000);
-    if (rateChanged && !audioSetRate(playRate)) {
-        Serial.println("[tts] could not switch rate, aborting playback");
-        f.close();
-        return 0;
+    if (playRate != gSpeakRate || (!gSpeakSession && playRate != 16000)) {
+        if (!audioSetRate(playRate)) {
+            Serial.println("[tts] could not switch rate, aborting playback");
+            f.close();
+            return 0;
+        }
+        gSpeakRate = playRate;
     }
 
-    digitalWrite(PIN_PA, HIGH);
-    // The amp needs a moment to come out of shutdown; feeding it immediately puts a
-    // click through the speaker that sounds like a fault.
-    delay(60);
+    if (!gSpeakSession) {
+        digitalWrite(PIN_PA, HIGH);
+        // The amp needs a moment to come out of shutdown; feeding it immediately
+        // puts a click through the speaker that sounds like a fault.
+        delay(60);
+    }
 
     // Block buffers. Writes are chunked: one i2s.write per 256 frames keeps the DMA
     // buffer fed with far less overhead than a call per frame.
@@ -435,16 +466,26 @@ static int playWavCore(const char *path, uint32_t forceRate) {
     if (outCount > 0) i2s.write((uint8_t *)out, outCount * 4);
 
     f.close();
-    delay(60);
-    digitalWrite(PIN_PA, LOW);
-
-    if (rateChanged) audioSetRate(16000);
+    if (!gSpeakSession) {
+        delay(60);
+        digitalWrite(PIN_PA, LOW);
+        if (playRate != 16000) {
+            audioSetRate(16000);
+            gSpeakRate = 16000;
+        }
+    }
     if (aborted) Serial.println("[tts] playback interrupted");
-    Serial.printf("[tts] played %u Hz, peak=%d\n", (unsigned)playRate, (int)peak);
-    return peak > 80 ? 1 : -1;
+    Serial.printf("[tts] played %u Hz, peak=%d%s\n", (unsigned)playRate, (int)peak,
+                  aborted ? " (abort)" : "");
+    return aborted ? -2 : (peak > 80 ? 1 : -1);
 }
 
 int audioPlayWavAtRate(const char *path) { return playWavCore(path, 0); }
+
+int audioPlayWavInSession(const char *path) {
+    if (!gSpeakSession) audioSpeakSessionBegin();
+    return playWavCore(path, 0);
+}
 
 int audioPlayWavForceRate(const char *path, uint32_t rate) {
     return playWavCore(path, rate);
@@ -525,14 +566,18 @@ int audioPlayWavStream(AudioPullFn pull, void *ctx) {
         return 0;
     }
 
-    const bool rateChanged = (rate != 16000);
-    if (rateChanged && !audioSetRate(rate)) {
-        Serial.println("[tts] could not switch rate");
-        return 0;
+    if (rate != gSpeakRate) {
+        if (!audioSetRate(rate)) {
+            Serial.println("[tts] could not switch rate");
+            return 0;
+        }
+        gSpeakRate = rate;
     }
 
-    digitalWrite(PIN_PA, HIGH);
-    delay(60);
+    if (!gSpeakSession) {
+        digitalWrite(PIN_PA, HIGH);
+        delay(60);
+    }
 
     // ---- samples ----
     //
@@ -540,8 +585,10 @@ int audioPlayWavStream(AudioPullFn pull, void *ctx) {
     // past the header and is topped up from the network whenever a block is needed.
     // It never grows past kFillCap, so a long answer costs no more memory than a
     // short one.
-    static const size_t kBlock = 256;                 // frames per i2s write
-    static const size_t kFillCap = 4096;
+    static const size_t kBlock = 256;  // frames per i2s write
+    // ~0.5 s of 16 kHz mono 16-bit — was 4 KB and underran on Wi-Fi jitter
+    // during long Ask recites (心经). Larger fill keeps I2S fed across stalls.
+    static const size_t kFillCap = 16384;
     static uint8_t pending[kFillCap];
     static int16_t out[kBlock * 2];
 
@@ -609,9 +656,14 @@ int audioPlayWavStream(AudioPullFn pull, void *ctx) {
         }
     }
 
-    delay(60);
-    digitalWrite(PIN_PA, LOW);
-    if (rateChanged) audioSetRate(16000);
+    if (!gSpeakSession) {
+        delay(60);
+        digitalWrite(PIN_PA, LOW);
+        if (rate != 16000) {
+            audioSetRate(16000);
+            gSpeakRate = 16000;
+        }
+    }
     Serial.printf("[tts] stream played, peak=%d%s\n", (int)peak, eof ? " (eof)" : "");
     if (aborted) return aborted;
     return peak > 80 ? 1 : -1;

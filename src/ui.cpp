@@ -522,7 +522,7 @@ void uiDraw(GFXcanvas1 &c, Page page, int menuIndex, const char *status) {
                 c.setCursor(kMx + 6, y);
                 c.print("MENU");
             } else {
-                const char *label = (i == 0) ? "CALENDAR" : "TODOS";
+                const char *label = (i == 0) ? "TASKS" : "TODOS";
                 const char *key = (i == 0) ? "calendar" : "todo";
                 c.setCursor(kMx + 6, y);
                 c.print(label);
@@ -553,7 +553,7 @@ void uiDraw(GFXcanvas1 &c, Page page, int menuIndex, const char *status) {
 
             if (menuIsSync(i)) {
                 char n[8];
-                int c2 = pendingCount();
+                int c2 = syncQueueCount();
                 if (c2 > 0) {
                     snprintf(n, sizeof(n), "%d", c2);
                     printRight(c, kRight - 6, y + 16, n);
@@ -750,7 +750,7 @@ void uiSync(GFXcanvas1 &c, int selected, int scroll, int total) {
 
     const int rows = 4;
     char names[16][24];
-    int n = listPending(names, 16);
+    int n = listSyncQueue(names, 16);
 
     for (int i = 0; i < rows; i++) {
         int idx = scroll + i;
@@ -763,10 +763,14 @@ void uiSync(GFXcanvas1 &c, int selected, int scroll, int total) {
         cjkEllipsize(names[idx], clipped, sizeof(clipped), kRight - 18);
         cjkDrawText(c, 18, rowY, clipped);
 
-        int tries = pendingFailures(names[idx]);
         char t[20];
-        if (tries > 0) snprintf(t, sizeof(t), "try %d/3", tries + 1);
-        else snprintf(t, sizeof(t), "new");
+        if (!strncmp(names[idx], "failed", 6)) {
+            snprintf(t, sizeof(t), "failed");
+        } else {
+            int tries = pendingFailures(names[idx]);
+            if (tries > 0) snprintf(t, sizeof(t), "try %d/3", tries + 1);
+            else snprintf(t, sizeof(t), "new");
+        }
         c.setFont(NULL);
         c.setCursor(18, rowY + 17);
         c.print(t);
@@ -793,7 +797,7 @@ void uiList(GFXcanvas1 &c, Kind kind, int selected, int scroll, int total) {
     for (int i = 0; i < rows; i++) {
         int idx = scroll + i;
         if (idx >= total) break;
-        const MemoItem *m = memoAt(kind, idx);
+        const IndexNote *m = memoAt(kind, idx);
         if (!m) break;
 
         int rowY = kBodyTop - 2 + i * 34;
@@ -813,7 +817,7 @@ void uiList(GFXcanvas1 &c, Kind kind, int selected, int scroll, int total) {
         cjkDrawText(c, 46, rowY, clipped);
 
         if (m->due[0]) {
-            char d[16];
+            char d[20];
             snprintf(d, sizeof(d), "%s", m->due);
             c.setFont(NULL);
             c.setCursor(46, rowY + 17);

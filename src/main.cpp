@@ -30,6 +30,11 @@ GFXcanvas1 &uiCanvas() { return canvas; }
 static Page page = Page::Home;
 static int menuIndex = 0;
 static char recordStatus[48] = "";
+
+// One recording pipeline has four stages: UPLOADING / TRANSCRIBING /
+// ORGANIZING / SAVING. Every progress display and log must use the same
+// denominator; a hard-coded 3 used to print "SAVING 4/3".
+static const int kPipelineStages = 4;
 static int memoIndex = 0;
 static int currentSerial = 1;
 static bool painted = false;
@@ -48,7 +53,9 @@ static int listScroll = 0;
 // the normal keys and the device can be left on it. `askAnswer` holds the reply
 // once it arrives; while the request is in flight it is empty and the page draws
 // the working screen instead.
-static char askAnswer[2400] = "";
+// Holds the Ask reply for paging and TTS. Sized for a long recite (transcript
+// quote); short schedule answers only use a fraction of this.
+static char askAnswer[6144] = "";
 static int askPage = 1;
 static int askPages = 1;
 static char askStatus[20] = "";
@@ -74,12 +81,16 @@ static const uint32_t kDoubleTapMs = 400;
 // Drill-down state for the today card view.
 static Kind cardKind = Kind::Calendar;
 static int cardIndex = 0;
-static const MemoItem *cardItems[kMaxItems];
+// Drill-down only needs today's rows, not the whole card catalog.
+static const int kMaxTodayCards = 256;
+static const IndexNote *cardItems[kMaxTodayCards];
+static TodayTask cardTasks[kMaxTodayCards];
+static bool cardIsTasks = false;
 static int cardTotal = 0;
 
 // Home screen selection between the two counters. Declared in ui.h so uiDraw
 // can highlight the right row.
-int homeRow = 0;  // 0 = CALENDAR, 1 = TODO
+int homeRow = 0;  // 0 = TASKS (today's calendar tasks), 1 = TODO
 
 // Settings page feedback, separate from recordStatus because that one is shared
 // with the home screen and would be clobbered on the way back. Cleared as soon
@@ -153,14 +164,14 @@ static void enterHomeRow() {
         page = Page::Item;
         return;
     }
-    showNotice("Nothing today", kindLabel(cardKind));
+    showNotice("Nothing today", homeRow == 0 ? "TASKS" : kindLabel(cardKind));
     holdNotice();
     page = Page::Home;
 }
 
 // True when the two short-press behaviours are identical for the page.
 static int nextItemCount() {
-    if (page == Page::Sync) return pendingCount();
+    if (page == Page::Sync) return syncQueueCount();
     if (page == Page::List) return boxCount();
     if (page == Page::Item) return cardTotal;
     return 0;
@@ -168,7 +179,17 @@ static int nextItemCount() {
 
 // Loads today's items for `cardKind` into the card buffer.
 static void loadCardItems() {
-    cardTotal = todayItems(cardKind, cardItems, kMaxItems);
+    if (cardKind == Kind::Calendar) {
+        cardIsTasks = true;
+        cardTotal = fillTodayCalendarTasks(cardTasks, kMaxTodayCards);
+    } else if (cardKind == Kind::Todo) {
+        // One card per undated todo task — same set as the Home TODOS counter.
+        cardIsTasks = true;
+        cardTotal = fillUndatedTodoTasks(cardTasks, kMaxTodayCards);
+    } else {
+        cardIsTasks = false;
+        cardTotal = todayItems(cardKind, cardItems, kMaxTodayCards);
+    }
     if (cardIndex >= cardTotal) cardIndex = cardTotal > 0 ? cardTotal - 1 : 0;
     if (cardIndex < 0) cardIndex = 0;
 }
@@ -189,6 +210,11 @@ static void playPending();
 // 1.84 s of panel time, so painting per stage change would spend more time drawing
 // than the upload itself; a slow tick keeps the status legible without stealing the
 // whole budget.
+// True while the Sync progress / WAITING / SAVED screen owns the panel.
+// Cleared when the pending queue is empty so WAITING cannot stick after the
+// last note files, fails out, or Wi-Fi drops mid-gap.
+static bool syncUiActive = false;
+
 void showQueueProgress() {
     // The bar shows progress through the note in hand, not through the whole
     // backlog.
@@ -197,10 +223,10 @@ void showQueueProgress() {
     // looked like the first one's progress was being reused rather than that a new
     // note had begun. Resetting per note makes each upload start from empty, and the
     // "2 / 4" counter carries the backlog position instead.
-    static const int kStages = 4;
+    static const int kStages = kPipelineStages;
     const char *stage = queueSyncStage();
     int step = 1;
-    if (!strcmp(stage, "TRANSCRIBING")) step = 2;
+    if (!strcmp(stage, "TRANSCRIBING") || !strncmp(stage, "ASR ", 4)) step = 2;
     else if (!strcmp(stage, "ORGANIZING")) step = 3;
     else if (!strcmp(stage, "SAVING")) step = 4;
 
@@ -209,8 +235,14 @@ void showQueueProgress() {
     // Counter is the note in hand: done + 1, clamped.
     int current = done + 1;
     if (current > total) current = total;
-    float frac = (float)step / (float)kStages;
+    float frac = (float)(step - 1) / (float)kStages;
+    if (step == 2 && cloudAsrChunks() > 1 && cloudAsrChunk() > 0) {
+        frac += ((float)cloudAsrChunk() / (float)cloudAsrChunks()) / (float)kStages;
+    } else {
+        frac = (float)step / (float)kStages;
+    }
 
+    syncUiActive = true;
     uiSyncProgress(canvas, current, total, stage, frac);
     epdShow(canvas.getBuffer());
 }
@@ -369,7 +401,7 @@ static void present() {
         if (listScroll < 0) listScroll = 0;
         uiList(canvas, currentBox, listIndex, listScroll, total);
     } else if (page == Page::Sync) {
-        int total = pendingCount();
+        int total = syncQueueCount();
         if (listIndex >= total) listIndex = total > 0 ? total - 1 : 0;
         if (listIndex < 0) listIndex = 0;
         if (listIndex < listScroll) listScroll = listIndex;
@@ -381,11 +413,19 @@ static void present() {
         loadCardItems();
         const char *title = "";
         const char *due = "";
-        if (cardTotal > 0 && cardIndex < cardTotal && cardItems[cardIndex]) {
+        const char *boxName = kindLabel(cardKind);
+        if (cardIsTasks) {
+            boxName = (cardKind == Kind::Todo) ? "TODOS" : "TASKS";
+            if (cardTotal > 0 && cardIndex < cardTotal) {
+                const IndexNote *note = indexNoteAt(cardTasks[cardIndex].itemAt);
+                if (note) title = note->title;
+                due = cardTasks[cardIndex].due;
+            }
+        } else if (cardTotal > 0 && cardIndex < cardTotal && cardItems[cardIndex]) {
             title = cardItems[cardIndex]->title;
             due = cardItems[cardIndex]->due;
         }
-        uiItemCard(canvas, kindLabel(cardKind), cardIndex, cardTotal, title, due);
+        uiItemCard(canvas, boxName, cardIndex, cardTotal, title, due);
     } else if (page == Page::Ask) {
         // Draw only; present() owns the single epdShow below.
         //
@@ -433,14 +473,14 @@ static void playSelected() {
         holdNotice();
         return;
     }
-    const MemoItem *m = memoAt(currentBox, listIndex);
+    const IndexNote *m = memoAt(currentBox, listIndex);
     if (!m) {
         showNotice("Not found", "");
         holdNotice();
         return;
     }
     char path[64];
-    notePath(path, sizeof(path), m->kind, m->file, ".wav");
+    notePath(path, sizeof(path), (Kind)m->kind, m->file, ".wav");
     if (!SD_MMC.exists(path)) {
         // Legacy flat layout, before notes were split into folders.
         snprintf(path, sizeof(path), "/fieldnote/%s.wav", m->file);
@@ -460,7 +500,7 @@ static void playSelected() {
 // sourced from the pending folder so a queued recording can be previewed.
 static void playPending() {
     char names[16][24];
-    int n = listPending(names, 16);
+    int n = listSyncQueue(names, 16);
     if (n <= 0) {
         showNotice("Nothing queued", "");
         holdNotice();
@@ -475,7 +515,9 @@ static void playPending() {
         holdNotice();
         return;
     }
-    showPlaying(listIndex + 1, names[listIndex], "queued");
+    const char *tag =
+        (!strncmp(names[listIndex], "failed", 6)) ? "failed" : "queued";
+    showPlaying(listIndex + 1, names[listIndex], tag);
     int played = audioPlayWav(path);
     if (played == 0) showPlaying(listIndex + 1, names[listIndex], "cannot play");
     else if (played < 0) showPlaying(listIndex + 1, names[listIndex], "silent file");
@@ -890,8 +932,14 @@ static void showRecording() {
 }
 
 static void stageCb(const char *stage, uint8_t step) {
-    Serial.printf("[stage] %s %u/3\n", stage, (unsigned)step);
-    uiStage(canvas, currentSerial, stage, step, 3);
+    char label[16];
+    const char *s = stage;
+    if (stage && !strcmp(stage, "TRANSCRIBING") && cloudAsrChunks() > 1) {
+        snprintf(label, sizeof(label), "ASR %d/%d", cloudAsrChunk(), cloudAsrChunks());
+        s = label;
+    }
+    Serial.printf("[stage] %s %u/%d\n", s ? s : "?", (unsigned)step, kPipelineStages);
+    uiStage(canvas, currentSerial, s, step, kPipelineStages);
     epdShow(canvas.getBuffer());
 }
 
@@ -906,7 +954,7 @@ struct BusyGuard {
 // Three ways into memory ASK:
 //
 //   double-tap BOOT     today     fixed "what should I do today"
-//   double-tap PWR      week      fixed "what's after today"
+//   double-tap PWR      week      fixed "next 7 days after today"
 //   long-press PWR      voice     hold to talk, release; ASR becomes the question
 //
 // Voice ASK shares the answer screen with the fixed gestures. Power off is not on
@@ -922,16 +970,11 @@ static const char *kAskQuestions[] = {
     // Today is dated work only. An open todo with no day (买牛奶, 重读红楼)
     // stays in the TODOS row; this gesture must not treat it as due today.
     "根据这些笔记，我今天有哪些安排？分成两部分说：先说今天时间已经过去的，再说还没到完成时间的，两部分不要混在一起。两部分都要说。有具体时间就必须说出来，包括几点几分，以及凌晨、早上、上午、中午、下午、傍晚、晚上、今晚。没有写日期的待办不要提。如果今天没有任何安排，就直接说没有。",
-    // Week: deliberately excludes today.
-    //
-    // Asking "what's on this week" produced answers that opened with today's items,
-    // which made the two gestures look identical -- the user saw the same M4 screws
-    // and 3pm meeting under both. Today is already covered by the other gesture, so
-    // this one asks for what comes after it. Saying so explicitly, and asking for
-    // "no items" when that is the truth, stops the model from padding the answer
-    // with today just because the range nominally includes it.
-    "根据这些笔记，我今天之后还有什么安排？按时间顺序列出有截止日期的事情。"
-    "如果今天之后没有安排，就直接说没有。",
+    // Week: next 7 days after today (tomorrow .. today+7). Excludes today
+    // (BOOT covers that) and anything beyond day+7.
+    "根据这些笔记，我未来7天有哪些安排？范围是从明天起连续7天，不含今天，也不含7天以后。"
+    "按时间顺序列出有截止日期的事情。没有写日期的待办不要提。"
+    "如果这7天里没有安排，就直接说没有。",
 };
 static const int kAskQuestionCount = 2;
 
@@ -1138,16 +1181,11 @@ static void askFromMemory(AskKind kind) {
     askStep = 3;
     page = Page::Ask;
 
-    // Start synthesis on its own task before painting.
-    //
-    // These two are independent -- the panel write is SPI, the request is Wi-Fi --
-    // and running them in sequence added the refresh (1840 ms) directly to the wait
-    // before the first word. The order matters in the other direction too: painting
-    // first would be wrong anyway, since the answer is what the user is waiting to
-    // read, and a network hiccup must not delay it.
+    // Kick TTS cache during the panel refresh; play from SD after present
+    // (settle after speech — waiting on settle delayed first audio).
     const bool speak = audioReady() && netOnline();
     if (speak) {
-        Serial.println("[ask] speaking (streaming, overlapped with the refresh)");
+        Serial.println("[ask] speaking (cache during refresh, SD play)");
         askSpeakRc = cloudSpeakTextStreamingStart(askAnswer);
         if (askSpeakRc != 0) {
             Serial.printf("[ask] speak start failed %d\n", askSpeakRc);
@@ -1157,20 +1195,19 @@ static void askFromMemory(AskKind kind) {
                       (int)netOnline());
     }
 
-    // Show the answer while the audio is already on its way.
     present();
+    if (speak && askSpeakRc == 0) cloudSpeakTextStreamingAllowPlay();
 
-    // Firm the answer up now rather than leaving it to loop(): the speech below
-    // keeps this function busy for as long as the answer takes to read out, and
-    // the working screen's residue would sit under the text for all of it.
-    epdSettle();
-
-    if (!speak || askSpeakRc != 0) return;
+    if (!speak || askSpeakRc != 0) {
+        epdSettle();
+        return;
+    }
 
     // Join the playback task. This returns only when the last sample has been
     // written (or a key interrupted it), so silence is not mistaken for completion.
     int prc = cloudSpeakTextStreamingWait();
     Serial.printf("[ask] speech finished rc=%d\n", prc);
+    epdSettle();
 
     // Playback treats a key press as "stop talking", so the press that ended it is
     // still sitting in the ISR flag. Without clearing it here, loop() sees a fresh
@@ -1321,14 +1358,19 @@ static void askVoiceFromHold() {
 
     const bool speak = audioReady() && netOnline();
     if (speak) {
+        Serial.println("[ask] voice speaking (cache during refresh, SD play)");
         askSpeakRc = cloudSpeakTextStreamingStart(askAnswer);
         if (askSpeakRc != 0) Serial.printf("[ask] speak start failed %d\n", askSpeakRc);
     }
     present();
-    epdSettle();
-    if (!speak || askSpeakRc != 0) return;
+    if (speak && askSpeakRc == 0) cloudSpeakTextStreamingAllowPlay();
+    if (!speak || askSpeakRc != 0) {
+        epdSettle();
+        return;
+    }
     int prc = cloudSpeakTextStreamingWait();
     Serial.printf("[ask] voice speech finished rc=%d\n", prc);
+    epdSettle();
     bootPressAt = 0;
     pwrPressAt = 0;
     waitRelease(PIN_BOOT);
@@ -1372,11 +1414,22 @@ static void captureFromHold() {
     char tmpBase[20];
     char baseName[24];
     char path[64];
-    for (;; serial++) {
+    bool slotFound = false;
+    for (serial = 1; serial <= 999; serial++) {
         snprintf(tmpBase, sizeof(tmpBase), "tmp%03d", serial);
         notePath(path, sizeof(path), Kind::Note, tmpBase, ".wav");
-        if (!SD_MMC.exists(path)) break;
-        if (serial > 998) break;
+        if (!SD_MMC.exists(path)) { slotFound = true; break; }
+    }
+    if (!slotFound) {
+        // The old loop broke out at 998 with tmp999 still pointing at an
+        // existing file, so a full card silently overwrote a recording.
+        showNotice("Card full", "No free temp slot");
+        delay(1200);
+        strncpy(recordStatus, "No free temp slot", sizeof(recordStatus));
+        recordStatus[sizeof(recordStatus) - 1] = 0;
+        page = Page::Home;
+        present();
+        return;
     }
 
     // Capture the wall-clock time before recording starts, so it reflects when
@@ -1446,7 +1499,7 @@ static void captureFromHold() {
         return;
     }
 
-    uiStage(canvas, serial, "CONNECTING", 1, 3);
+    uiStage(canvas, serial, "CONNECTING", 1, kPipelineStages);
     epdShow(canvas.getBuffer());
     Serial.printf("[note] %s serial=%d wav=%u bytes\n", baseName, serial, (unsigned)nbytes);
 
@@ -1461,7 +1514,8 @@ static void captureFromHold() {
     if (rc != 0) {
         showNotice("Cloud failed", cloudError());
         delay(1200);
-        strncpy(recordStatus, cloudError(), sizeof(recordStatus));
+        strncpy(recordStatus, cloudError(), sizeof(recordStatus) - 1);
+        recordStatus[sizeof(recordStatus) - 1] = 0;
         int tries = bumpPendingFailures(baseName);
         Serial.printf("[note] %s kept pending (attempt %d)\n", baseName, tries);
         scanAudioFiles();
@@ -1473,17 +1527,31 @@ static void captureFromHold() {
     // Success: file it into its box and rename to <kind><NNN>, then show the
     // real box and serial. Filing must happen first: the id on screen has to be
     // the one the file actually got, not the recording-time counter.
-    strncpy(recordStatus, "Saved", sizeof(recordStatus));
-
     Kind target = kindFromKey(cloudLastKind());
     char filedBase[24] = "";
     int filedSerial = serialOf(baseName);
     if (fileNoteAs(baseName, target, filedBase, sizeof(filedBase)) > 0) {
         filedSerial = serialOf(filedBase);
+        strncpy(recordStatus, "Saved", sizeof(recordStatus));
+        recordStatus[sizeof(recordStatus) - 1] = 0;
         Serial.printf("[note] filed as %s/%s\n", kindFolder(target), filedBase);
     } else {
+        // The cloud calls succeeded but the note is still in pending/. Showing
+        // "Saved" and indexing it here created a phantom card while the queue
+        // reprocessed the same recording as a duplicate. Leave it pending,
+        // count the failure and let queueLoop own the bounded retry.
         snprintf(filedBase, sizeof(filedBase), "%s", baseName);
         Serial.printf("[note] filing failed, kept %s pending\n", filedBase);
+        int tries = bumpPendingFailures(baseName);
+        Serial.printf("[note] %s filing failure %d recorded\n", baseName, tries);
+        strncpy(recordStatus, "Filing failed - will retry", sizeof(recordStatus));
+        recordStatus[sizeof(recordStatus) - 1] = 0;
+        showNotice("Not saved", "Will retry sync");
+        delay(1200);
+        scanAudioFiles();
+        page = Page::Home;
+        present();
+        return;
     }
 
     // Saved card: box name, serial, and the note's title so the result is
@@ -1700,6 +1768,9 @@ void setup() {
     // After a deep-sleep wake the note index comes back from the snapshot taken
     // on the way down, not from a scan of the card.
     storeBegin(cause != ESP_SLEEP_WAKEUP_UNDEFINED);
+    // Interrupted notes/tmpNNN.wav stay on the card until the user explicitly
+    // stages them (console `u tmp`). Auto-recover on boot used to push half-
+    // finished takes into the upload queue without confirmation.
     wifiStoreBegin();
     const uint32_t tStore = millis();
     audioBegin();
@@ -1989,18 +2060,29 @@ void loop() {
     // for a moment and then the home screen appearing mid-batch, as if the queue had
     // finished when it had only done one of two.
     if (!queueBusy() && queueLastSaved()) {
+        syncUiActive = true;
         uiSyncProgress(canvas, queueSyncDone(), queueSyncTotal(), "SAVED", 1.0f);
         epdShow(canvas.getBuffer());
         queueClearSaved();
     }
 
-    // A drain has ended and there is nothing left: put the normal page back.
+    // Sync UI owns the panel and the queue is empty: restore the normal page.
     //
-    // Only consumed when the queue is actually empty. queueTakeSyncFinished() is raised
-    // once per note, not once per batch, so taking it after the first note cleared the
-    // flag and the end of the batch then had nothing to act on -- the progress screen
-    // stayed up after the last note was filed.
-    if (queuePending() == 0 && queueTakeSyncFinished()) {
+    // Driven by syncUiActive rather than only queueTakeSyncFinished(): the finished
+    // flag is raised once per note, and can already have been consumed, or never set
+    // if the last pending note left the queue outside queueLoop (e.g. failed rename
+    // elsewhere). Without this, WAITING/SAVING stayed on the panel after the backlog
+    // was gone.
+    if (syncUiActive && !queueBusy() && queuePending() == 0) {
+        syncUiActive = false;
+        (void)queueTakeSyncFinished();
+        if (!userBusy && (page == Page::Home || page == Page::Menu ||
+                          page == Page::List || page == Page::Item ||
+                          page == Page::Sync || page == Page::Settings)) {
+            present();
+        }
+    } else if (queuePending() == 0 && queueTakeSyncFinished()) {
+        // Drain ended without ever painting Sync UI (or after we already cleared).
         if (!userBusy && (page == Page::Home || page == Page::Menu ||
                           page == Page::List || page == Page::Item ||
                           page == Page::Sync || page == Page::Settings)) {
@@ -2024,6 +2106,7 @@ void loop() {
             int total = queueSyncTotal();
             int current = queueSyncDone() + 1;
             if (current > total) current = total;
+            syncUiActive = true;
             uiSyncProgress(canvas, current, total, "WAITING", 0.0f);
             epdShow(canvas.getBuffer());
         }

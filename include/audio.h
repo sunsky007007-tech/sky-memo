@@ -45,4 +45,11 @@ typedef size_t (*AudioPullFn)(uint8_t *out, size_t max, void *ctx);
 // -2 when interrupted by a key.
 int audioPlayWavStream(AudioPullFn pull, void *ctx);
 
+// Multi-chunk Ask recite: keep the amp up and leave the codec at the file rate
+// between parts so seams are not a click + re-init. Call End when finished (or
+// after an abort). Play with audioPlayWavInSession while the session is open.
+void audioSpeakSessionBegin();
+void audioSpeakSessionEnd();
+int audioPlayWavInSession(const char *path);
+
 void audioEnd();

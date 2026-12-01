@@ -353,7 +353,7 @@ def home(selected, toast=None):
     sc.header("NOTE")
     sc.gfx(F9, X0, 46, "15 NOV")
     sc.gfx(F18B, X0, 78, "TODAY")
-    for i, (l, c) in enumerate([("CALENDAR", "6"), ("TODO", "14"), ("MENU", None)]):
+    for i, (l, c) in enumerate([("TASKS", "6"), ("TODO", "14"), ("MENU", None)]):
         sc.menu_row(86 + i * ROW_PITCH, selected == i, l, c)
     if toast:
         sc.hline(FOOT_RULE)

@@ -258,7 +258,7 @@ def home(selected, toast=None):
     sc.text(M, 40, "15 NOV", "m", 13)
     sc.text(M - 1, 50, "TODAY", "b", 38)
     # three list rows, 22 px high, 3 px apart
-    items = [("CALENDAR", "6"), ("TODO", "14"), ("MENU", None)]
+    items = [("TASKS", "6"), ("TODO", "14"), ("MENU", None)]
     y = 98
     for i, (l, r) in enumerate(items):
         sc.row(y + i * 25, 22, selected == i, l, r, size=13)

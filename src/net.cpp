@@ -12,9 +12,11 @@
 #include <esp_random.h>
 #include <esp_mac.h>
 #include <esp_wifi.h>
+#include <esp_heap_caps.h>
 #include <time.h>
 
 static WebServer server(80);
+static void invalidateRootCache();  // defined alongside the root page cache below
 static Preferences prefs;
 static bool portal = false;
 static bool running = false;
@@ -62,7 +64,9 @@ static void tokenBegin() {
     } else {
         generateToken();
         prefs.putString("token", accessToken);
-        Serial.printf("[web] access token created: %s\n", accessToken);
+        // The token is shown on the device's Settings screen; do not echo it
+        // into a serial log that is routinely captured and shared.
+        Serial.println("[web] access token created; read it from the Settings screen");
     }
     prefs.end();
 }
@@ -85,12 +89,15 @@ void netRotateToken() {
     prefs.begin("fieldnote", false);
     prefs.putString("token", accessToken);
     prefs.end();
-    Serial.printf("[web] access token rotated: %s\n", accessToken);
+    // Never print the token: serial logs are often captured, and the token is
+    // the only thing standing between a LAN neighbour and every recording.
+    Serial.println("[web] access token rotated (see Settings screen)");
+    invalidateRootCache();  // the cached page still embeds the old token
 }
 
 // True when the request carries the token, either as ?t= or as the cookie.
 static bool tokenOk() {
-    if (!accessToken[0]) return true;      // not initialised yet: do not lock out
+    if (!accessToken[0]) return false;     // never fail open: tokenBegin() runs in startServer()
     if (server.hasArg("t") && server.arg("t") == accessToken) return true;
     // Cookie requires "Cookie" to be registered with collectHeaders() in
     // startServer(); without that this branch never matches and every reload after
@@ -126,9 +133,17 @@ static void denyAccess() {
 // the header (older browsers, curl) are allowed, because the token is still required
 // and a same-site cookie is not sent cross-site anyway.
 static bool sameSiteRequest() {
-    if (!server.hasHeader("Sec-Fetch-Site")) return true;
-    String v = server.header("Sec-Fetch-Site");
-    return v == "same-origin" || v == "none";
+    if (server.hasHeader("Sec-Fetch-Site")) {
+        String v = server.header("Sec-Fetch-Site");
+        return v == "same-origin" || v == "none";
+    }
+    // Older clients and curl send no Fetch Metadata. Do not simply trust them:
+    // check Origin/Referer so a link from another site cannot ride along with
+    // the cookie. A bare direct request with neither header is still allowed.
+    String mine = String("http://") + server.hostHeader();
+    if (server.hasHeader("Origin")) return server.header("Origin") == mine;
+    if (server.hasHeader("Referer")) return server.header("Referer").startsWith(mine + "/");
+    return true;
 }
 
 // Set while a console scan owns the radio, so netLoop does not start a connect
@@ -350,29 +365,59 @@ static String tickLabelForOccurrence(const MemoItem *m, const char *iso) {
 
 static void appendOccurrenceRow(String &out, const MemoItem *m, int idx, bool done,
                                 const char *iso, const char *view,
-                                const char *labelOverride = nullptr) {
-    if (!m) return;
-    String tick = String("/tick?f=") + m->file + "&k=calendar&i=" + String(idx) +
+                                const char *labelOverride = nullptr,
+                                const char *metaOverride = nullptr,
+                                bool seriesAdvance = false, int ruleIdx = 0,
+                                bool tickable = true, bool ended = false) {
+    if (!m || !iso || !iso[0]) return;
+    (void)idx;
+    // Keyed by occurrence due (rrule instance), not by a 16-slot bit index.
+    String tick = String("/tick?f=") + m->file + "&k=calendar&d=" + String(iso) +
                   "&v=" + view;
+    if (seriesAdvance) {
+        tick += "&series=1&ri=";
+        tick += String(ruleIdx);
+    }
     String label = (labelOverride && labelOverride[0])
                        ? String(labelOverride)
                        : tickLabelForOccurrence(m, iso);
+    bool recurring = metaOverride && metaOverride[0];
+    // Series rows on Tasks stay Open visually; click advances the next due.
+    if (seriesAdvance) done = false;
+    if (ended) done = true;
     out += "<div class='task-row";
     if (done) out += " is-done";
+    if (recurring || seriesAdvance || ended) out += " is-repeat";
     out += "' data-done='";
     out += done ? "1" : "0";
     out += "' data-mask='";
     out += done ? "1" : "0";
+    if (seriesAdvance) out += "' data-series='1";
+    if (ended) out += "' data-ended='1";
     out += "' data-ticks=\"";
-    out += tick;
-    out += "\"><a class='check";
-    if (done) out += " on";
-    out += "' href=\"";
-    out += tick;
-    out += "\" aria-label=toggle></a><div class=body><div class=t>";
+    if (tickable) out += tick;
+    out += "\">";
+    if (tickable) {
+        out += "<a class='check";
+        if (done) out += " on";
+        out += "' href=\"";
+        out += tick;
+        out += "\" aria-label=toggle></a>";
+    } else {
+        out += "<span class='check on' aria-hidden=true></span>";
+    }
+    out += "<div class=body><div class=t>";
     out += esc(label.c_str());
     out += "</div><div class=m>";
-    if (iso && iso[0]) {
+    if (recurring || seriesAdvance || ended) {
+        out += "<span class=repeat>";
+        out += esc(metaOverride && metaOverride[0] ? metaOverride : "");
+        out += "</span>";
+        out += " · <span class=next-due>";
+        String pretty = prettyDateTime(iso, true);
+        out += esc(pretty.length() ? pretty.c_str() : iso);
+        out += "</span> · ";
+    } else if (iso && iso[0]) {
         String pretty = prettyDateTime(iso, true);
         out += esc(pretty.length() ? pretty.c_str() : iso);
         out += " · ";
@@ -380,7 +425,8 @@ static void appendOccurrenceRow(String &out, const MemoItem *m, int idx, bool do
     out += "Memory #";
     out += esc(m->file);
     out += "</div></div>";
-    if (done) out += "<span class=tag-done>Done</span>";
+    if (ended) out += "<span class=tag-done>Ended</span>";
+    else if (done) out += "<span class=tag-done>Done</span>";
     else out += "<span class=tag-open>Open</span>";
     out += "</div>";
 }
@@ -392,12 +438,17 @@ struct OccRow {
     char file[24];
     char due[20];
     char label[160];
+    char meta[96];  // period badge for recurring; empty → pretty due
     uint8_t idx;
     uint8_t done;
+    uint8_t series;  // Tasks advance-on-click recurring row
+    uint8_t ended;   // exhausted series → 已完成 tab, not tickable
+    uint8_t ruleIdx;
     uint16_t seq;
 };
 // Shared scratch: Tasks emit finishes before Today collects.
 static OccRow gOccRows[kMaxOccRows];
+static OccRow gOccRowsDone[kMaxOccRows];
 
 static void dueSortKey(const char *iso, char *out, size_t n) {
     if (!out || n < 2) return;
@@ -432,7 +483,9 @@ static int cmpOccRow(const void *a, const void *b) {
 }
 
 static bool pushOccRow(OccRow *rows, int *n, int maxN, const MemoItem *m, int idx,
-                       bool done, const char *iso, const char *labelOverride) {
+                       bool done, const char *iso, const char *labelOverride,
+                       const char *metaOverride = nullptr, bool seriesAdvance = false,
+                       int ruleIdx = 0, bool ended = false) {
     if (!rows || !n || *n >= maxN || !m || !m->file[0]) return false;
     OccRow &r = rows[*n];
     memset(&r, 0, sizeof(r));
@@ -444,8 +497,13 @@ static bool pushOccRow(OccRow *rows, int *n, int maxN, const MemoItem *m, int id
         String lab = tickLabelForOccurrence(m, iso);
         strncpy(r.label, lab.c_str(), sizeof(r.label) - 1);
     }
+    if (metaOverride && metaOverride[0])
+        strncpy(r.meta, metaOverride, sizeof(r.meta) - 1);
     r.idx = (uint8_t)idx;
-    r.done = done ? 1 : 0;
+    r.done = (ended || (!seriesAdvance && done)) ? 1 : 0;
+    r.series = seriesAdvance ? 1 : 0;
+    r.ended = ended ? 1 : 0;
+    r.ruleIdx = (uint8_t)ruleIdx;
     r.seq = (uint16_t)(*n);
     (*n)++;
     return true;
@@ -454,12 +512,198 @@ static bool pushOccRow(OccRow *rows, int *n, int maxN, const MemoItem *m, int id
 static void emitOccRows(String &out, OccRow *rows, int n, const char *view) {
     if (!rows || n <= 0) return;
     qsort(rows, (size_t)n, sizeof(OccRow), cmpOccRow);
-    MemoItem stub;
+    // Static: MemoItem is ~1.6 KB; stack copy blew loopTask canary.
+    static MemoItem stub;
     for (int i = 0; i < n; i++) {
         memset(&stub, 0, sizeof(stub));
         strncpy(stub.file, rows[i].file, sizeof(stub.file) - 1);
+        bool ended = rows[i].ended != 0;
         appendOccurrenceRow(out, &stub, rows[i].idx, rows[i].done != 0, rows[i].due,
-                            view, rows[i].label);
+                            view, rows[i].label, rows[i].meta, rows[i].series != 0,
+                            rows[i].ruleIdx, !ended /* tickable */, ended);
+    }
+}
+
+
+static void appendRuleClock(char *out, size_t n, const RruleIndex *r) {
+    if (!out || !r || n < 2) return;
+    size_t len = strlen(out);
+    if (r->hour >= 0 && r->minute >= 0) {
+        if (len + 7 < n) snprintf(out + len, n - len, " %02d:%02d", r->hour, r->minute);
+        return;
+    }
+    if (!r->fuzzy_period) return;
+    const char *fz = "";
+    switch (r->fuzzy_period) {
+        case 1: fz = "早上"; break;
+        case 2: fz = "中午"; break;
+        case 3: fz = "下午"; break;
+        case 4: fz = "晚上"; break;
+        case 5: fz = "夜里"; break;
+    }
+    if (!fz[0]) return;
+    if (len + strlen(fz) + 2 < n) {
+        out[len++] = ' ';
+        strncpy(out + len, fz, n - len - 1);
+    }
+}
+
+// Finite COUNT/UNTIL → date span or "共N次", not open-ended 每天/每周.
+// calendar020 is DAILY;COUNT=5 for one work week — must not look perpetual.
+static bool formatFiniteSeriesMeta(const RruleIndex *r, char *out, size_t n,
+                                   int startMon, int startMday) {
+    if (!r || !out || n < 8) return false;
+    int endMon = 0, endMday = 0;
+    if (r->until_ts) {
+        struct tm te;
+        time_t ts = (time_t)r->until_ts;
+        if (localtime_r(&ts, &te)) {
+            endMon = te.tm_mon + 1;
+            endMday = te.tm_mday;
+        }
+    } else if (r->count > 0 && r->dtstart_ts) {
+        int stepDays = 1;
+        if (r->freq == 1) stepDays = r->interval ? (int)r->interval : 1;
+        else if (r->freq == 2) stepDays = 7 * (r->interval ? (int)r->interval : 1);
+        else
+            return false;  // monthly/yearly span needs calendar math; use 共N次
+        if (r->freq == 1 || r->freq == 2) {
+            time_t endTs =
+                (time_t)r->dtstart_ts + (time_t)(r->count - 1) * stepDays * 86400;
+            struct tm te;
+            if (localtime_r(&endTs, &te)) {
+                endMon = te.tm_mon + 1;
+                endMday = te.tm_mday;
+            }
+        }
+    } else {
+        return false;
+    }
+    if (startMon >= 1 && startMday >= 1 && endMon >= 1 && endMday >= 1) {
+        if (startMon == endMon && startMday == endMday)
+            snprintf(out, n, "%d/%d", startMon, startMday);
+        else
+            snprintf(out, n, "%d/%d–%d/%d", startMon, startMday, endMon, endMday);
+        appendRuleClock(out, n, r);
+        return true;
+    }
+    if (r->count > 0) {
+        snprintf(out, n, "共%u次", (unsigned)r->count);
+        appendRuleClock(out, n, r);
+        return true;
+    }
+    return false;
+}
+
+// Series subtitle for Tasks. Yearly/monthly use the anniversary pattern
+// (每年 5月30日), not the shared task dtstart — one note can hold 5/30 and
+// 9/30 with the same dtstart, which used to paint both rows as 5月30日.
+static void ruleSeriesMeta(const RruleIndex *r, char *out, size_t n) {
+    if (!out || n < 8) return;
+    out[0] = 0;
+    if (!r) return;
+    char startDay[12] = "";
+    int startMon = 0, startMday = 0;
+    if (r->dtstart_ts) {
+        struct tm t;
+        time_t ts = (time_t)r->dtstart_ts;
+        if (localtime_r(&ts, &t)) {
+            snprintf(startDay, sizeof(startDay), "%04d-%02d-%02d", t.tm_year + 1900,
+                     t.tm_mon + 1, t.tm_mday);
+            startMon = t.tm_mon + 1;
+            startMday = t.tm_mday;
+        }
+    }
+    int month = r->bymonth ? (int)r->bymonth : startMon;
+    int mday = r->bymonthday ? (int)r->bymonthday : startMday;
+    (void)startDay;
+
+    // Short bounded runs (下周每天打卡 COUNT=5): show the span, not 每天.
+    if ((r->count > 0 || r->until_ts) && formatFiniteSeriesMeta(r, out, n, startMon, startMday))
+        return;
+
+    if (r->freq == 4) {
+        if (month >= 1 && mday >= 1) {
+            if (r->interval > 1)
+                snprintf(out, n, "每%u年 %d月%d日", (unsigned)r->interval, month, mday);
+            else
+                snprintf(out, n, "每年 %d月%d日", month, mday);
+        } else {
+            strncpy(out, r->interval > 1 ? "每多年" : "每年", n - 1);
+        }
+        appendRuleClock(out, n, r);
+        return;
+    }
+    if (r->freq == 3) {
+        if (r->count > 0) {
+            snprintf(out, n, "共%u次", (unsigned)r->count);
+            appendRuleClock(out, n, r);
+            return;
+        }
+        if (mday >= 1) {
+            if (r->interval > 1)
+                snprintf(out, n, "每%u月 %d日", (unsigned)r->interval, mday);
+            else
+                snprintf(out, n, "每月 %d日", mday);
+        } else {
+            strncpy(out, r->interval > 1 ? "每多月" : "每月", n - 1);
+        }
+        appendRuleClock(out, n, r);
+        return;
+    }
+    if (r->freq == 2) {
+        static const char *kDays[] = {"日", "一", "二", "三", "四", "五", "六"};
+        char days[48] = "";
+        size_t dlen = 0;
+        for (int d = 0; d < 7; d++) {
+            if (!(r->byday_mask & (1u << d))) continue;
+            if (dlen && dlen + 3 < sizeof(days)) {
+                days[dlen++] = (char)0xE3;
+                days[dlen++] = (char)0x80;
+                days[dlen++] = (char)0x81;  // UTF-8 、
+                days[dlen] = 0;
+            }
+            size_t one = strlen(kDays[d]);
+            if (dlen + one + 1 >= sizeof(days)) break;
+            memcpy(days + dlen, kDays[d], one);
+            dlen += one;
+            days[dlen] = 0;
+        }
+        if (days[0]) {
+            if (r->interval > 1)
+                snprintf(out, n, "每%u周周%s", (unsigned)r->interval, days);
+            else
+                snprintf(out, n, "每周%s", days);
+        } else if (r->interval > 1) {
+            snprintf(out, n, "每%u周", (unsigned)r->interval);
+        } else {
+            strncpy(out, "每周", n - 1);
+        }
+        appendRuleClock(out, n, r);
+        return;
+    }
+    if (r->freq == 1) {
+        if (r->interval > 1)
+            snprintf(out, n, "每%u天", (unsigned)r->interval);
+        else
+            strncpy(out, "每天", n - 1);
+        appendRuleClock(out, n, r);
+        return;
+    }
+}
+
+static void ruleTaskLabel(const MemoItem *m, const RruleIndex *r, char *out, size_t n) {
+    if (!out || n < 2) return;
+    out[0] = 0;
+    if (m && r && memoNthNlField(m->actions, (int)r->task_idx, out, n) && out[0]) return;
+    if (m && m->title[0]) {
+        strncpy(out, m->title, n - 1);
+        out[n - 1] = 0;
+        return;
+    }
+    if (m && m->file[0]) {
+        strncpy(out, m->file, n - 1);
+        out[n - 1] = 0;
     }
 }
 
@@ -552,7 +796,10 @@ static String fmtMmSs(int sec) {
 // One card from meta.json fields: title, kind, due/dues, summary, topics,
 // actions, facts (also accepted as remember when reading), created.
 // Memories shows actions as a plain list (no Open/Done); Today/Tasks tick.
-static void appendCard(String &html, const MemoItem *m, Kind kind) {
+// Recurring Schedule uses catalog rrules (one line per series), not the
+// expanded 16-row dues window.
+static void appendCard(String &html, const MemoItem *m, Kind kind, bool recurring,
+                       const IndexNote *cat = nullptr) {
     html += "<article class=card data-kind=\"";
     html += kindKey(kind);
     html += "\" data-file=\"";
@@ -578,7 +825,19 @@ static void appendCard(String &html, const MemoItem *m, Kind kind) {
         html += F("</div>");
     }
 
-    if (m->due[0] || m->dues[0]) {
+    // Recurring notes already explain themselves in Schedule below. Do not also
+    // print the expanded dues window ("16 times · first → last") — that was the
+    // old tick-list range, not something the user said.
+    if (recurring) {
+        char today[16] = "";
+        clockDateIso(today, sizeof(today));
+        bool activeToday = today[0] && memoActiveOnDate(m, today);
+        if (activeToday) {
+            html += F("<div class='due soon'>");
+            html += kCalIcon;
+            html += F("<b>Today</b></div>");
+        }
+    } else if (m->due[0] || m->dues[0]) {
         int nDues = 0;
         const char *first = nullptr;
         const char *last = nullptr;
@@ -665,9 +924,67 @@ static void appendCard(String &html, const MemoItem *m, Kind kind) {
         html += F("</div>");
     }
 
-    // actions:[{due,action}] — show due · label when paired; else plain labels.
-    if (m->actions[0]) {
-        html += F("<div class=block><div class=label>Actions</div><ul class=action-list>");
+    // Recurring: one Schedule line per catalog rule (每年 5月1日 · 过劳动节).
+    // Do not walk the 16-row dues expansion — that re-listed every occurrence.
+    if (recurring) {
+        html += F("<div class=block><div class=label>Schedule</div><ul class=action-list>");
+        int emitted = 0;
+        if (cat) {
+            for (int ri = 0; ri < cat->nRules; ri++) {
+                const RruleIndex *rr = indexRuleAt(cat, ri);
+                if (!rr || rr->freq == 0) continue;
+                char meta[96] = "";
+                ruleSeriesMeta(rr, meta, sizeof(meta));
+                char label[160] = "";
+                ruleTaskLabel(m, rr, label, sizeof(label));
+                html += "<li>";
+                if (meta[0]) {
+                    html += "<span class=repeat>";
+                    html += esc(meta);
+                    html += "</span>";
+                    if (label[0]) html += "<span class=sep>&middot;</span>";
+                }
+                if (label[0]) html += esc(label);
+                html += "</li>";
+                emitted++;
+            }
+        }
+        if (!emitted) {
+            // Fallback: unique action titles (not consecutive-only; 劳动节/国庆
+            // alternated and used to dump ~16 rows).
+            char seen[8][160];
+            int nSeen = 0;
+            int n = memoOccurrenceCount(m);
+            for (int i = 0; i < n && i < 16; i++) {
+                char dueOne[24] = "";
+                char actOne[160] = "";
+                memoNthOccurrence(m, i, dueOne, sizeof(dueOne), actOne, sizeof(actOne));
+                if (!actOne[0]) continue;
+                bool dup = false;
+                for (int s = 0; s < nSeen; s++) {
+                    if (!strcmp(seen[s], actOne)) {
+                        dup = true;
+                        break;
+                    }
+                }
+                if (dup) continue;
+                if (nSeen < 8) {
+                    strncpy(seen[nSeen], actOne, sizeof(seen[0]) - 1);
+                    seen[nSeen][sizeof(seen[0]) - 1] = 0;
+                    nSeen++;
+                }
+                html += "<li>";
+                html += esc(actOne);
+                html += "</li>";
+            }
+        }
+        html += F("</ul></div>");
+    } else if (m->actions[0]) {
+        // Todo notes have no dates: label the list Todo. One-shot calendar
+        // still uses Tasks (dated rows).
+        html += F("<div class=block><div class=label>");
+        html += (kind == Kind::Todo) ? F("Todo") : F("Tasks");
+        html += F("</div><ul class=action-list>");
         int n = memoOccurrenceCount(m);
         for (int i = 0; i < n && i < 16; i++) {
             char dueOne[24] = "";
@@ -675,7 +992,7 @@ static void appendCard(String &html, const MemoItem *m, Kind kind) {
             memoNthOccurrence(m, i, dueOne, sizeof(dueOne), actOne, sizeof(actOne));
             if (!actOne[0]) continue;
             html += "<li>";
-            if (dueOne[0]) {
+            if (dueOne[0] && kind != Kind::Todo) {
                 String pretty = prettyDateTime(dueOne, true);
                 html += "<span class=action-due>";
                 html += esc(pretty.length() ? pretty.c_str() : dueOne);
@@ -688,9 +1005,8 @@ static void appendCard(String &html, const MemoItem *m, Kind kind) {
     }
 
     String wav = String(m->file) + ".wav";
-    char recorded[18] = "";
-    int durSec = wavDurationSec(kind, m->file, recorded, sizeof(recorded));
-    const char *recAt = m->created[0] ? m->created : recorded;
+    const char *recAt = m->created;
+    int durSec = indexWavDurationSec(m->file);
     String durLabel = fmtMmSs(durSec);
     html += F("<div class=rec>");
     html += kMicIcon;
@@ -790,18 +1106,29 @@ static const char *kCss =
     ".panel .label{font-size:.68rem;letter-spacing:.12em;text-transform:uppercase;"
     "color:var(--muted);margin-bottom:8px}"
     ".today-bulk{display:flex;gap:8px;flex-wrap:wrap;margin-bottom:12px}"
+    ".hidden{display:none!important}"
     ".task-row{display:flex;gap:12px;align-items:flex-start;background:var(--paper);"
     "border-radius:14px;padding:12px;margin-bottom:8px;border:1px solid transparent}"
     ".task-row:hover{border-color:var(--line)}"
     ".task-row.is-done{opacity:.6}"
     ".task-row.is-done .t{color:var(--muted);text-decoration:line-through}"
     ".check{width:22px;height:22px;border-radius:50%;border:2px solid #9aa3ad;flex:none;"
-    "display:block;text-decoration:none;box-sizing:border-box}"
+    "display:block;text-decoration:none;box-sizing:border-box;"
+    "-webkit-tap-highlight-color:transparent;touch-action:manipulation}"
     ".check.on{background:var(--accent);border-color:var(--accent);"
+    "box-shadow:inset 0 0 0 3px var(--paper)}"
+    /* Series rows stay Open; press fills the circle, release clears it. */
+    ".task-row[data-series='1'] .check:active,"
+    ".task-row[data-series='1'] .check.press{"
+    "background:var(--accent);border-color:var(--accent);"
     "box-shadow:inset 0 0 0 3px var(--paper)}"
     ".task-row .body{flex:1;min-width:0}"
     ".task-row .t{font-weight:700}"
     ".task-row .m{font-size:.78rem;color:var(--muted);margin-top:3px}"
+    ".task-row.is-repeat{border-color:#c5dde8}"
+    ".repeat{display:inline;color:#1a5f7a;font-weight:700;"
+    "background:#e4f1f5;padding:1px 7px;border-radius:6px}"
+    ".action-list .repeat{margin-right:4px}"
     ".tag-open,.tag-done{font-size:.72rem;font-weight:700;padding:4px 8px;border-radius:999px;"
     "flex:none}"
     ".tag-open{background:#fff;border:1px solid var(--line)}"
@@ -989,11 +1316,129 @@ static String jsString(const char *s) {
  // time. Mutations (tick/forget/settings) clear it.
 static String cachedRootHtml;
 static uint32_t cachedRootAt = 0;
-static const uint32_t kRootCacheMs = 30000;
+// Cold / rebuild still reads SD for Today labels; cache keeps repeat opens snappy.
+static const uint32_t kRootCacheMs = 300000;
 
 static void invalidateRootCache() {
     cachedRootHtml = "";
     cachedRootAt = 0;
+}
+
+static void isoDateFromTs(time_t ts, char *out, size_t n) {
+    if (!out || n < 11) return;
+    out[0] = 0;
+    if (ts <= 0) return;
+    struct tm t;
+    if (!localtime_r(&ts, &t)) return;
+    snprintf(out, n, "%04d-%02d-%02d", t.tm_year + 1900, t.tm_mon + 1, t.tm_mday);
+}
+
+static const char *rruleFreqName(uint8_t freq) {
+    switch (freq) {
+        case 1: return "daily";
+        case 2: return "weekly";
+        case 3: return "monthly";
+        case 4: return "yearly";
+        default: return "";
+    }
+}
+
+static void appendCalRepeatJson(String &json, bool &first, const RruleIndex *r,
+                                const char *title, const char *file) {
+    if (!r) return;
+    const char *freq = rruleFreqName(r->freq);
+    if (!freq[0]) return;
+    if (!first) json += ",";
+    first = false;
+    char from[12] = "";
+    char until[12] = "";
+    isoDateFromTs((time_t)r->dtstart_ts, from, sizeof(from));
+    if (r->until_ts) isoDateFromTs((time_t)r->until_ts, until, sizeof(until));
+    json += "{\"freq\":";
+    json += jsString(freq);
+    json += ",\"from\":";
+    json += jsString(from);
+    json += ",\"until\":";
+    json += jsString(until);
+    json += ",\"monthday\":";
+    json += String(r->bymonthday > 0 ? (int)r->bymonthday : 0);
+    json += ",\"month\":";
+    json += String((int)r->bymonth);
+    json += ",\"monthdays\":[";
+    if (r->freq == 3 && r->bymonthday >= 1) json += String((int)r->bymonthday);
+    json += "],\"dates\":[";
+    if (r->freq == 4 && r->bymonth >= 1 && r->bymonthday >= 1) {
+        char md[8];
+        snprintf(md, sizeof(md), "%02d-%02d", r->bymonth, r->bymonthday);
+        json += jsString(md);
+    }
+    json += "],\"byDay\":[";
+    if (r->freq == 2 && r->byday_mask) {
+        static const char *kDays[] = {"SU", "MO", "TU", "WE", "TH", "FR", "SA"};
+        bool dFirst = true;
+        for (int d = 0; d < 7; d++) {
+            if (!(r->byday_mask & (1u << d))) continue;
+            if (!dFirst) json += ",";
+            dFirst = false;
+            json += jsString(kDays[d]);
+        }
+    }
+    json += "],\"times\":[";
+    if (r->hour >= 0 && r->minute >= 0) {
+        char hhmm[8];
+        snprintf(hhmm, sizeof(hhmm), "%02d:%02d", r->hour, r->minute);
+        json += jsString(hhmm);
+    }
+    json += "],\"title\":";
+    json += jsString(title && title[0] ? title : file);
+    json += ",\"file\":";
+    json += jsString(file);
+    json += "}";
+}
+
+static void appendCalEventJson(String &json, bool &first, const char *iso, const char *title,
+                               const char *file) {
+    if (!iso || strlen(iso) < 10) return;
+    if (!first) json += ",";
+    first = false;
+    char date[11];
+    memcpy(date, iso, 10);
+    date[10] = 0;
+    String tim = (strlen(iso) >= 16) ? String(iso).substring(11, 16) : "";
+    json += "{\"d\":\"";
+    json += date;
+    json += "\",\"t\":";
+    json += jsString(tim.c_str());
+    json += ",\"title\":";
+    json += jsString(title && title[0] ? title : file);
+    json += ",\"file\":";
+    json += jsString(file);
+    json += "}";
+}
+
+static int cmpTodayTaskByItem(const void *a, const void *b) {
+    const TodayTask *x = (const TodayTask *)a;
+    const TodayTask *y = (const TodayTask *)b;
+    if (x->itemAt != y->itemAt) return (int)x->itemAt - (int)y->itemAt;
+    return strcmp(x->due, y->due);
+}
+
+// FAT usedBytes() walks the card. Cache a minute so Today + Setup do not
+// pay for it twice on one page, or on every refresh.
+static int sdFreePctCached() {
+    static uint32_t at = 0;
+    static int pct = 0;
+    if (at && (millis() - at) < 60000) return pct;
+    pct = 0;
+    uint64_t total = SD_MMC.totalBytes();
+    uint64_t used = SD_MMC.usedBytes();
+    if (total > 0) {
+        uint64_t freeB = total > used ? total - used : 0;
+        pct = (int)((freeB * 100ULL) / total);
+        if (pct > 100) pct = 100;
+    }
+    at = millis();
+    return pct;
 }
 
 static void handleRoot() {
@@ -1004,11 +1449,12 @@ static void handleRoot() {
     if (server.hasArg("t") && accessToken[0]) {
         String cookie = "t=";
         cookie += accessToken;
-        cookie += "; Path=/; HttpOnly; SameSite=Lax; Max-Age=2592000";
+        cookie += "; Path=/; HttpOnly; SameSite=Strict; Max-Age=2592000";
         server.sendHeader("Set-Cookie", cookie);
     }
     portalTouch();
     const uint32_t tGen = millis();
+    Serial.printf("[web] / build start\n");
     if (cachedRootHtml.length() && (millis() - cachedRootAt) < kRootCacheMs) {
         server.sendHeader("Cache-Control", "no-store, must-revalidate");
         server.sendHeader("Pragma", "no-cache");
@@ -1041,214 +1487,180 @@ static void handleRoot() {
     html += F("<a href=#setup data-go=setup>Setup</a>");
     html += F("</nav></header><main>");
 
-    // Reads the card itself (not only the 48-item RAM index).
-    static char stems[128][24];
-    int nCal = 0, nTodo = 0, nNote = 0;
+    // Catalog in RAM lists every filed note. Calendar/Todo cards stay
+    // catalog-only (title/created + rrule Schedule) so / does not re-read ~90
+    // meta.json files. Note cards load meta so Remember (facts), summary, and
+    // topics show again — notes are fewer and that is where facts live.
+    const uint32_t tCards = millis();
+    int nCal = memoCount(Kind::Calendar);
+    int nTodo = memoCount(Kind::Todo);
+    int nNote = memoCount(Kind::Note);
     String memCards;
     memCards.reserve(40000);
-    // Tasks page: same task-row chrome as Today, calendar actions only.
-    // Collect then sort (Open→due asc); emitted after the card scan.
-    int nTaskOcc = 0;
+    int nTaskOcc = 0, nTaskDoneOcc = 0;
     String taskRows;
     taskRows.reserve(12000);
-    int nTaskOpen = 0, nTaskTotal = 0;
-    // Calendar page: one JSON event per due / dues[] occurrence.
+    String taskDoneRows;
+    taskDoneRows.reserve(8000);
+    int nTaskOpen = 0, nTaskActive = 0, nTaskFinished = 0;
     String calEventsJson;
     calEventsJson.reserve(12000);
     calEventsJson = "[";
     bool calEvFirst = true;
+    String calRepeatsJson;
+    calRepeatsJson.reserve(1500);
+    calRepeatsJson = "[";
+    bool calRepFirst = true;
+
+    auto memoFromCatalog = [](MemoItem *out, const IndexNote *cat, Kind k) {
+        memset(out, 0, sizeof(*out));
+        if (!out || !cat) return;
+        strncpy(out->file, cat->file, sizeof(out->file) - 1);
+        strncpy(out->title, cat->title, sizeof(out->title) - 1);
+        strncpy(out->due, cat->due, sizeof(out->due) - 1);
+        strncpy(out->created, cat->created, sizeof(out->created) - 1);
+        out->someday = cat->someday != 0;
+        out->kind = k;
+    };
 
     for (Kind k : {Kind::Calendar, Kind::Todo, Kind::Note}) {
-        int n = listKindAudio(k, stems, 128);
-        if (k == Kind::Calendar) nCal = n;
-        else if (k == Kind::Todo) nTodo = n;
-        else nNote = n;
-        // Static: MemoItem is large; stack allocation here blew the 8 KB loopTask
-        // canary once actions/dues buffers grew.
+        int nKind = memoCount(k);
         static MemoItem note;
-        for (int i = 0; i < n; i++) {
-            if (!loadNoteMeta(k, stems[i], &note)) continue;
-            appendCard(memCards, &note, k);
-            if (k == Kind::Calendar && (note.due[0] || note.dues[0] || note.actions[0])) {
-                // Agenda shows action text per occurrence, not the note title
-                // (e.g. "远程打卡" twice on one day, not "下周远程打卡安排").
-                auto emitCal = [&](const char *iso, const char *label) {
-                    if (!iso || strlen(iso) < 10) return;
-                    if (!calEvFirst) calEventsJson += ",";
-                    calEvFirst = false;
-                    char date[11];
-                    memcpy(date, iso, 10);
-                    date[10] = 0;
-                    String tim = (strlen(iso) >= 16) ? String(iso).substring(11, 16) : "";
-                    const char *show = (label && label[0])
-                                           ? label
-                                           : (note.title[0] ? note.title : note.file);
-                    calEventsJson += "{\"d\":\"";
-                    calEventsJson += date;
-                    calEventsJson += "\",\"t\":";
-                    calEventsJson += jsString(tim.c_str());
-                    calEventsJson += ",\"title\":";
-                    calEventsJson += jsString(show);
-                    calEventsJson += ",\"file\":";
-                    calEventsJson += jsString(note.file);
-                    calEventsJson += "}";
-                };
-                if (memoOccurrencesPaired(&note)) {
-                    int nOcc = memoOccurrenceCount(&note);
-                    for (int oi = 0; oi < nOcc && oi < 16; oi++) {
-                        char dueOne[24] = "";
-                        char actOne[160] = "";
-                        memoNthOccurrence(&note, oi, dueOne, sizeof(dueOne), actOne,
-                                          sizeof(actOne));
-                        if (dueOne[0]) emitCal(dueOne, actOne);
+        for (int i = 0; i < nKind; i++) {
+            if ((i & 3) == 0) delay(0);  // keep the TCP stack alive while scanning
+            const IndexNote *cat = memoAt(k, i);
+            if (!cat || !cat->file[0]) continue;
+            if (k == Kind::Note) {
+                // Need meta for Remember / summary / topics on note cards.
+                if (!loadNoteMeta(k, cat->file, &note)) memoFromCatalog(&note, cat, k);
+            } else {
+                memoFromCatalog(&note, cat, k);
+            }
+            bool isRepeat = false;
+            if (k == Kind::Calendar) {
+                for (int ri = 0; ri < cat->nRules; ri++) {
+                    const RruleIndex *rr = indexRuleAt(cat, ri);
+                    if (rr && rr->freq != 0) {
+                        isRepeat = true;
+                        break;
                     }
-                } else if (note.dues[0]) {
-                    const char *p = note.dues;
-                    while (*p) {
-                        while (*p == '\n' || *p == '\r') p++;
-                        if (!*p) break;
-                        char one[24];
-                        size_t o = 0;
-                        while (p[o] && p[o] != '\n' && p[o] != '\r' && o + 1 < sizeof(one)) {
-                            one[o] = p[o];
-                            o++;
+                }
+            }
+            appendCard(memCards, &note, k, isRepeat, cat);
+            // Tasks + calendar JSON from catalog rules (no meta re-read).
+            if (k == Kind::Calendar && cat->nRules > 0) {
+                for (int ri = 0; ri < cat->nRules; ri++) {
+                    const RruleIndex *rr = indexRuleAt(cat, ri);
+                    if (!rr) continue;
+                    char label[160] = "";
+                    ruleTaskLabel(&note, rr, label, sizeof(label));
+                    if (rr->freq == 0) {
+                        char dueOne[20] = "";
+                        char startDay[12] = "";
+                        isoDateFromTs((time_t)rr->dtstart_ts, startDay, sizeof(startDay));
+                        if (!startDay[0]) continue;
+                        indexRuleDueOnDate(rr, startDay, dueOne, sizeof(dueOne));
+                        if (!dueOne[0]) continue;
+                        bool done = occurrenceIsDone(cat->file, Kind::Calendar, dueOne);
+                        if (done) {
+                            if (nTaskDoneOcc < kMaxOccRows) {
+                                pushOccRow(gOccRowsDone, &nTaskDoneOcc, kMaxOccRows, &note, 0,
+                                           true, dueOne, label[0] ? label : nullptr, nullptr);
+                                nTaskFinished++;
+                            }
+                        } else if (nTaskOcc < kMaxOccRows) {
+                            pushOccRow(gOccRows, &nTaskOcc, kMaxOccRows, &note, 0, false,
+                                       dueOne, label[0] ? label : nullptr, nullptr);
+                            nTaskActive++;
+                            nTaskOpen++;
                         }
-                        one[o] = 0;
-                        String lab = tickLabelForOccurrence(&note, one);
-                        emitCal(one, lab.c_str());
-                        p += o;
+                        continue;
                     }
-                } else if (note.actions[0] && note.due[0]) {
-                    // Date-only single due + multi actions: one agenda row per action.
-                    int nOcc = memoOccurrenceCount(&note);
-                    for (int oi = 0; oi < nOcc && oi < 16; oi++) {
-                        char dueOne[24] = "";
-                        char actOne[160] = "";
-                        memoNthOccurrence(&note, oi, dueOne, sizeof(dueOne), actOne,
-                                          sizeof(actOne));
-                        emitCal(dueOne[0] ? dueOne : note.due, actOne);
+                    char tickDue[20] = "";
+                    char meta[96] = "";
+                    ruleSeriesMeta(rr, meta, sizeof(meta));
+                    if (indexRuleFirstOpenDue(rr, cat->file, Kind::Calendar, tickDue,
+                                              sizeof(tickDue), 400)) {
+                        if (nTaskOcc < kMaxOccRows) {
+                            pushOccRow(gOccRows, &nTaskOcc, kMaxOccRows, &note, 0, false,
+                                       tickDue, label[0] ? label : nullptr, meta, true, ri);
+                            nTaskActive++;
+                            nTaskOpen++;
+                        }
+                    } else if (nTaskDoneOcc < kMaxOccRows) {
+                        // Exhausted COUNT/UNTIL (or fully ticked): 已完成 tab.
+                        char endedDue[20] = "";
+                        isoDateFromTs((time_t)rr->dtstart_ts, endedDue, sizeof(endedDue));
+                        if (rr->hour >= 0 && rr->minute >= 0 && strlen(endedDue) >= 10) {
+                            char timed[20];
+                            snprintf(timed, sizeof(timed), "%.10sT%02d:%02d", endedDue, rr->hour,
+                                     rr->minute);
+                            strncpy(endedDue, timed, sizeof(endedDue) - 1);
+                        }
+                        if (!endedDue[0]) continue;
+                        char endedMeta[96] = "";
+                        if (meta[0])
+                            snprintf(endedMeta, sizeof(endedMeta), "已结束 · %s", meta);
+                        else
+                            strncpy(endedMeta, "已结束", sizeof(endedMeta) - 1);
+                        pushOccRow(gOccRowsDone, &nTaskDoneOcc, kMaxOccRows, &note, 0, true,
+                                   endedDue, label[0] ? label : nullptr, endedMeta, false, ri,
+                                   true /* ended */);
+                        nTaskFinished++;
                     }
-                } else {
-                    emitCal(note.due, nullptr);
                 }
             }
             if (k != Kind::Calendar) continue;
-            // Paired actions[{due,action}]: one Tasks row per occurrence.
-            // Legacy: timed dues / date-only+actions / dues-only.
-            if (memoOccurrencesPaired(&note)) {
-                int n = memoOccurrenceCount(&note);
-                for (int idx = 0; idx < n && idx < 16; idx++) {
-                    char dueOne[24] = "";
-                    char actOne[160] = "";
-                    memoNthOccurrence(&note, idx, dueOne, sizeof(dueOne), actOne,
-                                      sizeof(actOne));
-                    if (!actOne[0]) continue;
-                    bool done = (note.doneMask >> idx) & 1;
-                    nTaskTotal++;
-                    if (!done) nTaskOpen++;
-                    pushOccRow(gOccRows, &nTaskOcc, kMaxOccRows, &note, idx, done,
-                               dueOne, actOne);
-                }
-            } else {
-                bool anyTimedDue = false;
-                if (note.dues[0]) {
-                    const char *p = note.dues;
-                    while (*p) {
-                        while (*p == '\n' || *p == '\r') p++;
-                        if (!*p) break;
-                        size_t o = 0;
-                        while (p[o] && p[o] != '\n' && p[o] != '\r') o++;
-                        if (o >= 16) anyTimedDue = true;
-                        p += o;
+            if (cat->nRules > 0) {
+                for (int ri = 0; ri < cat->nRules; ri++) {
+                    const RruleIndex *rr = indexRuleAt(cat, ri);
+                    if (!rr) continue;
+                    const char *show = note.title[0] ? note.title : note.file;
+                    if (rr->freq == 0) {
+                        char dueOne[20] = "";
+                        isoDateFromTs((time_t)rr->dtstart_ts, dueOne, sizeof(dueOne));
+                        if (dueOne[0] && rr->hour >= 0 && rr->minute >= 0) {
+                            char timed[20];
+                            snprintf(timed, sizeof(timed), "%sT%02d:%02d", dueOne, rr->hour,
+                                     rr->minute);
+                            appendCalEventJson(calEventsJson, calEvFirst, timed, show, note.file);
+                        } else {
+                            appendCalEventJson(calEventsJson, calEvFirst, dueOne, show, note.file);
+                        }
+                    } else {
+                        appendCalRepeatJson(calRepeatsJson, calRepFirst, rr, show, note.file);
                     }
                 }
-                if (anyTimedDue) {
-                    const char *p = note.dues;
-                    int idx = 0;
-                    while (*p && idx < 16) {
-                        while (*p == '\n' || *p == '\r') p++;
-                        if (!*p) break;
-                        char one[24];
-                        size_t o = 0;
-                        while (p[o] && p[o] != '\n' && p[o] != '\r' &&
-                               o + 1 < sizeof(one)) {
-                            one[o] = p[o];
-                            o++;
-                        }
-                        one[o] = 0;
-                        if (o >= 16) {
-                            bool done = (note.doneMask >> idx) & 1;
-                            nTaskTotal++;
-                            if (!done) nTaskOpen++;
-                            pushOccRow(gOccRows, &nTaskOcc, kMaxOccRows, &note, idx,
-                                       done, one, nullptr);
-                        }
-                        idx++;
-                        p += o;
-                    }
-                } else if (note.actions[0]) {
-                    String a = note.actions;
-                    int start = 0, idx = 0;
-                    while (start <= (int)a.length() && idx < 16) {
-                        int nl = a.indexOf('\n', start);
-                        if (nl < 0) nl = a.length();
-                        String one = a.substring(start, nl);
-                        one.trim();
-                        if (one.length()) {
-                            bool done = (note.doneMask >> idx) & 1;
-                            nTaskTotal++;
-                            if (!done) nTaskOpen++;
-                            pushOccRow(gOccRows, &nTaskOcc, kMaxOccRows, &note, idx,
-                                       done, note.due[0] ? note.due : "",
-                                       one.c_str());
-                            idx++;
-                        }
-                        start = nl + 1;
-                    }
-                } else if (note.dues[0]) {
-                    const char *p = note.dues;
-                    int idx = 0;
-                    while (*p && idx < 16) {
-                        while (*p == '\n' || *p == '\r') p++;
-                        if (!*p) break;
-                        char one[24];
-                        size_t o = 0;
-                        while (p[o] && p[o] != '\n' && p[o] != '\r' &&
-                               o + 1 < sizeof(one)) {
-                            one[o] = p[o];
-                            o++;
-                        }
-                        one[o] = 0;
-                        if (o >= 10) {
-                            bool done = (note.doneMask >> idx) & 1;
-                            nTaskTotal++;
-                            if (!done) nTaskOpen++;
-                            pushOccRow(gOccRows, &nTaskOcc, kMaxOccRows, &note, idx,
-                                       done, one, nullptr);
-                        }
-                        idx++;
-                        p += o;
-                    }
-                }
+            } else if (note.due[0]) {
+                // No catalog rules: emit the next due from the index row.
+                if (!calEvFirst) calEventsJson += ",";
+                calEvFirst = false;
+                char date[11];
+                memcpy(date, note.due, 10);
+                date[10] = 0;
+                String tim = (strlen(note.due) >= 16) ? String(note.due).substring(11, 16) : "";
+                calEventsJson += "{\"d\":\"";
+                calEventsJson += date;
+                calEventsJson += "\",\"t\":";
+                calEventsJson += jsString(tim.c_str());
+                calEventsJson += ",\"title\":";
+                calEventsJson += jsString(note.title[0] ? note.title : note.file);
+                calEventsJson += ",\"file\":";
+                calEventsJson += jsString(note.file);
+                calEventsJson += "}";
             }
         }
     }
+    const uint32_t tAfterCards = millis();
     emitOccRows(taskRows, gOccRows, nTaskOcc, "tasks");
+    emitOccRows(taskDoneRows, gOccRowsDone, nTaskDoneOcc, "tasks");
     int nAll = nCal + nTodo + nNote;
 
-    // Today: one row per dues occurrence that falls on today (action label +
-    // Open/Done). Ticking Tuesday 07:30 does not mark Wednesday 07:30 Done.
+    // Today: one row per rrule hit today. Done is keyed by that due instance.
     html += F("<section class='view on' id=v-today>");
     html += F("<h1 class=page-title>Today.</h1>");
     {
-        int freePct = 0;
-        uint64_t total = SD_MMC.totalBytes();
-        uint64_t used = SD_MMC.usedBytes();
-        if (total > 0) {
-            uint64_t freeB = total > used ? total - used : 0;
-            freePct = (int)((freeB * 100ULL) / total);
-            if (freePct > 100) freePct = 100;
-        }
+        int freePct = sdFreePctCached();
         html += "<div class=status-pill>";
         html += String(freePct);
         html += "% free · ";
@@ -1266,126 +1678,80 @@ static void handleRoot() {
     {
         char todayIsoLocal[16] = "";
         clockDateIso(todayIsoLocal, sizeof(todayIsoLocal));
-        const MemoItem *items[32];
-        int tn = todayItems(Kind::Calendar, items, 32);
+        static TodayTask todayHits[512];
+        int tn = fillTodayCalendarTasks(todayHits, 512);
+        if (tn > 1) qsort(todayHits, (size_t)tn, sizeof(TodayTask), cmpTodayTaskByItem);
         int nTodayOcc = 0;
         String todayRows;
         todayRows.reserve(8000);
+        static MemoItem todayNote;
+        int lastTodayAt = -1;
         for (int i = 0; i < tn; i++) {
-            const MemoItem *m = items[i];
-            bool emitted = false;
-            // Paired actions[{due,action}]: only rows whose due falls on today.
-            // Legacy timed dues / date-only+actions keep the older branches.
-            if (memoOccurrencesPaired(m) && todayIsoLocal[0]) {
-                int n = memoOccurrenceCount(m);
-                for (int idx = 0; idx < n && idx < 16; idx++) {
-                    char dueOne[24] = "";
-                    char actOne[160] = "";
-                    memoNthOccurrence(m, idx, dueOne, sizeof(dueOne), actOne,
-                                      sizeof(actOne));
-                    if (!actOne[0] || strlen(dueOne) < 10) continue;
-                    if (strncmp(dueOne, todayIsoLocal, 10) != 0) continue;
-                    bool done = (m->doneMask >> idx) & 1;
-                    if (pushOccRow(gOccRows, &nTodayOcc, kMaxOccRows, m, idx, done,
-                                   dueOne, actOne))
-                        emitted = true;
-                }
-            } else {
-            bool todayTimed = false;
-            if (m->dues[0] && todayIsoLocal[0]) {
-                const char *p = m->dues;
-                int idx = 0;
-                while (*p && idx < 16) {
-                    while (*p == '\n' || *p == '\r') p++;
-                    if (!*p) break;
-                    char one[24];
-                    size_t o = 0;
-                    while (p[o] && p[o] != '\n' && p[o] != '\r' && o + 1 < sizeof(one)) {
-                        one[o] = p[o];
-                        o++;
-                    }
-                    one[o] = 0;
-                    if (o >= 10 && !strncmp(one, todayIsoLocal, 10) && o >= 16)
-                        todayTimed = true;
-                    idx++;
-                    p += o;
-                }
+            const IndexNote *it = indexNoteAt(todayHits[i].itemAt);
+            if (!it) continue;
+            if ((int)todayHits[i].itemAt != lastTodayAt) {
+                memoFromCatalog(&todayNote, it, (Kind)it->kind);
+                lastTodayAt = (int)todayHits[i].itemAt;
             }
-            if (todayTimed) {
-                const char *p = m->dues;
-                int idx = 0;
-                while (*p && idx < 16) {
-                    while (*p == '\n' || *p == '\r') p++;
-                    if (!*p) break;
-                    char one[24];
-                    size_t o = 0;
-                    while (p[o] && p[o] != '\n' && p[o] != '\r' && o + 1 < sizeof(one)) {
-                        one[o] = p[o];
-                        o++;
-                    }
-                    one[o] = 0;
-                    if (o >= 16 && !strncmp(one, todayIsoLocal, 10)) {
-                        bool done = (m->doneMask >> idx) & 1;
-                        if (pushOccRow(gOccRows, &nTodayOcc, kMaxOccRows, m, idx,
-                                       done, one, nullptr))
-                            emitted = true;
-                    }
-                    idx++;
-                    p += o;
-                }
-            } else if (m->actions[0]) {
-                String a = m->actions;
-                const char *iso = m->due[0] ? m->due : "";
-                int start = 0, idx = 0;
-                while (start <= (int)a.length() && idx < 16) {
-                    int nl = a.indexOf('\n', start);
-                    if (nl < 0) nl = a.length();
-                    String one = a.substring(start, nl);
-                    one.trim();
-                    if (one.length()) {
-                        bool done = (m->doneMask >> idx) & 1;
-                        if (pushOccRow(gOccRows, &nTodayOcc, kMaxOccRows, m, idx,
-                                       done, iso, one.c_str()))
-                            emitted = true;
-                        idx++;
-                    }
-                    start = nl + 1;
-                }
-            } else if (m->dues[0] && todayIsoLocal[0]) {
-                const char *p = m->dues;
-                int idx = 0;
-                while (*p && idx < 16) {
-                    while (*p == '\n' || *p == '\r') p++;
-                    if (!*p) break;
-                    char one[24];
-                    size_t o = 0;
-                    while (p[o] && p[o] != '\n' && p[o] != '\r' && o + 1 < sizeof(one)) {
-                        one[o] = p[o];
-                        o++;
-                    }
-                    one[o] = 0;
-                    if (o >= 10 && !strncmp(one, todayIsoLocal, 10)) {
-                        bool done = (m->doneMask >> idx) & 1;
-                        if (pushOccRow(gOccRows, &nTodayOcc, kMaxOccRows, m, idx,
-                                       done, one, nullptr))
-                            emitted = true;
-                    }
-                    idx++;
-                    p += o;
-                }
-            }
-            }  // legacy Today branches
-            if (!emitted) {
-                bool done = (m->doneMask & 1) != 0;
-                pushOccRow(gOccRows, &nTodayOcc, kMaxOccRows, m, 0, done,
-                           m->due[0] ? m->due : "", nullptr);
-            }
+            const MemoItem *m = &todayNote;
+            const char *dueHit = todayHits[i].due;
+            // Catalog title is enough for Today rows; skip meta.json here.
+            bool done = occurrenceIsDone(it->file, Kind::Calendar, dueHit);
+            pushOccRow(gOccRows, &nTodayOcc, kMaxOccRows, m, 0, done, dueHit,
+                       m->title[0] ? m->title : nullptr);
         }
         emitOccRows(todayRows, gOccRows, nTodayOcc, "today");
         if (nTodayOcc == 0) html += F("<div class=empty>今天没有可勾选的安排。</div>");
         else html += todayRows;
     }
     html += F("</div></section>");
+
+    // Pending / failed recordings: still on the card, not filed into a box.
+    // Without these cards the web Memories page looked empty after Cloud failed.
+    {
+        char syncNames[16][24];
+        int nSync = listSyncQueue(syncNames, 16);
+        for (int si = 0; si < nSync; si++) {
+            const char *base = syncNames[si];
+            bool isFail = !strncmp(base, "failed", 6);
+            char wavPath[80];
+            pendingPath(wavPath, sizeof(wavPath), base, ".wav");
+            File wf = SD_MMC.open(wavPath, FILE_READ);
+            size_t nbytes = wf ? wf.size() : 0;
+            if (wf) wf.close();
+            int durSec = 0;
+            if (nbytes > 44) durSec = (int)((nbytes - 44) / (16000 * 2));
+            String durLabel = fmtMmSs(durSec);
+            String wav = String(base) + ".wav";
+            memCards += "<article class=card data-kind=\"sync\" data-file=\"";
+            memCards += esc(base);
+            memCards += "\"><div class=row><span class=id>";
+            memCards += isFail ? "failed" : "pending";
+            memCards += " · sync</span></div><h3>";
+            memCards += esc(base);
+            memCards += "</h3><p class=summary>";
+            memCards += isFail ? "云端处理失败，录音仍在卡上，可播放。"
+                               : "等待上传 / 转写。";
+            memCards += "</p><div class=rec>";
+            memCards += kMicIcon;
+            memCards += "<span>";
+            memCards += isFail ? "未归档" : "排队中";
+            memCards += "</span><span class=sep>&middot;</span><span>时长 ";
+            memCards += durLabel;
+            memCards += "</span></div><div class=player data-dur=\"";
+            memCards += String(durSec);
+            memCards += "\"><button type=button class=play aria-label=play>&#9654;</button>"
+                        "<div class=bar><i></i></div><span class=time>0:00 / ";
+            memCards += durLabel;
+            memCards += "</span><span class=speaker aria-hidden=true></span>"
+                        "<audio preload=none src=\"/audio?f=";
+            memCards += wav;
+            memCards += "\"></audio></div><div class=actions>";
+            memCards += "<a class=\"btn ghost sm\" href=\"/download?f=";
+            memCards += wav + "\" data-dl=\"";
+            memCards += wav + "\">下载wav</a></div></article>";
+        }
+    }
 
     // Memories: stats + search + All/Calendar/Todo/Note + full cards
     html += F("<section class=view id=v-memories><h1 class=page-title>Memories.</h1>");
@@ -1404,7 +1770,8 @@ static void handleRoot() {
     html += F("<button type=button class='chip on' data-kind=\"all\">All</button>");
     html += F("<button type=button class=chip data-kind=\"calendar\">Calendar</button>");
     html += F("<button type=button class=chip data-kind=\"todo\">Todo</button>");
-    html += F("<button type=button class=chip data-kind=\"note\">Note</button></div>");
+    html += F("<button type=button class=chip data-kind=\"note\">Note</button>"
+              "<button type=button class=chip data-kind=\"sync\">Sync</button></div>");
     html += F("<div class=mem-batch>"
               "<button type=button class='btn secondary sm' id=mem-select-visible>全选当前</button>"
               "<button type=button class='btn secondary sm' id=mem-clear-sel>取消选择</button>"
@@ -1417,6 +1784,7 @@ static void handleRoot() {
     html += F("</div></section>");
 
     calEventsJson += "]";
+    calRepeatsJson += "]";
     char todayIso[16] = "";
     clockDateIso(todayIso, sizeof(todayIso));
 
@@ -1434,23 +1802,41 @@ static void handleRoot() {
               "<h2 class=page-title style='font-size:1.6rem;margin:4px 0 14px' id=agendaTitle></h2>"
               "<div id=agendaList></div></div></div></section>");
 
-    // Tasks: same layout as Today, calendar actions only (all dates).
+    // Tasks: one row per calendar rule. Open tab = active; Done tab = finished
+    // one-shots + exhausted series.
     html += F("<section class=view id=v-tasks>");
     html += F("<h1 class=page-title>Tasks.</h1>");
     html += "<div class=status-pill>";
     html += String(nTaskOpen);
     html += " open · ";
-    html += String(nTaskTotal);
-    html += " total</div>";
+    html += String(nTaskFinished);
+    html += " done</div>";
+    html += F("<div class=filters id=task-tabs style=margin:0 0 14px>");
+    html += "<button type=button class='chip on' data-task-tab=open>进行中 ";
+    html += String(nTaskActive);
+    html += "</button>";
+    html += "<button type=button class=chip data-task-tab=done>已完成 ";
+    html += String(nTaskFinished);
+    html += "</button></div>";
     html += F("<div class='panel today-list' id=task-list>");
     html += F("<div class=label>Calendar</div>");
-    html += F("<div class=today-bulk>"
-              "<button type=button class='btn sm' data-task-all=done>全部完成</button>"
-              "<button type=button class='btn ghost sm' data-task-all=open>全部未完成</button>"
+    // Batch: one click-equivalent per row. Series advance once; one-shots mark
+    // done. Undo only applies to one-shots (series ticks are one-way).
+    html += F("<div class='today-bulk' id=task-bulk-open>"
+              "<button type=button class='btn sm' data-task-batch=tick "
+              "title='单次标完成；周期推进到下一次'>全部勾选一次</button>"
               "</div>");
+    html += F("<div class='today-bulk hidden' id=task-bulk-done>"
+              "<button type=button class='btn ghost sm' data-task-batch=undo "
+              "title='仅还原已完成的单次任务'>还原单次</button>"
+              "</div>");
+    html += F("<div id=task-list-open>");
     if (taskRows.length()) html += taskRows;
-    else html += F("<div class=empty>还没有可勾选的 actions。</div>");
-    html += F("</div></section>");
+    else html += F("<div class=empty>没有进行中的日历任务。</div>");
+    html += F("</div><div id=task-list-done class=hidden>");
+    if (taskDoneRows.length()) html += taskDoneRows;
+    else html += F("<div class=empty>还没有已完成或已结束的任务。</div>");
+    html += F("</div></div></section>");
 
     // Setup: prototype card grid — Wi‑Fi / API key / token / storage.
     // Reachable over the device AP (192.168.4.1) when there is no STA network.
@@ -1524,10 +1910,11 @@ static void handleRoot() {
               "placeholder='网络名称 (SSID)' value='");
     if (firstSaved) html += esc(first.ssid);
     html += F("'>");
+    // Never echo a stored password back into the page: anyone who can read the
+    // setup HTML once (proxy, saved page, shared screen) would obtain every
+    // saved Wi-Fi credential. handleWifi() treats an empty pass as "keep".
     html += F("<div class=pwrow><input class=field name=pass id=passin type=password "
-              "maxlength=64 placeholder='密码' value='");
-    if (firstSaved) html += esc(first.pass);
-    html += F("'>"
+              "maxlength=64 placeholder='密码（留空则保持不变）' value=''>"
               "<button type=button class=pwbtn onclick=\"togglePw()\" "
               "id=pwbtn aria-label='show password'>显示</button></div>");
     html += F("<button type=submit class=btn>保存网络</button>");
@@ -1561,18 +1948,64 @@ static void handleRoot() {
               "onclick=\"return confirm('轮换后旧链接与 Cookie 将失效，确定？')\">"
               "Rotate token</a></div>");
 
+    // --- Interrupted tmp recordings (power-cut leftovers) ---
+    {
+        char tmps[16][24];
+        int nTmp = listTempRecordings(tmps, 16);
+        html += F("<div class=setup-card><h3>未完成录音</h3>");
+        if (nTmp <= 0) {
+            html += F("<p>没有中断留下的 tmp 录音。</p></div>");
+        } else {
+            html += F("<p>录到一半断电等留下的草稿。确认后可上传识别，或删除。</p>");
+            for (int i = 0; i < nTmp; i++) {
+                char recorded[18] = "";
+                int durSec = wavDurationSec(Kind::Note, tmps[i], recorded, sizeof(recorded));
+                String durLabel = fmtMmSs(durSec);
+                String wav = String(tmps[i]) + ".wav";
+                html += F("<div class=wifi-slot style=margin-top:8px>");
+                html += F("<div class=slot-body><div class=slot-ssid>");
+                html += esc(tmps[i]);
+                html += F("</div><div class=slot-meta>时长 ");
+                html += durLabel;
+                if (recorded[0]) {
+                    html += F(" · ");
+                    html += prettyDateTime(recorded, true);
+                }
+                html += F("</div></div><div class=slot-act style=flex-wrap:wrap>");
+                // Same custom player as Memories: native <audio controls> on a
+                // multi-MB WAV over the device radio often never starts on phones.
+                html += "<div class=player data-dur=\"";
+                html += String(durSec);
+                html += "\">";
+                html += F("<button type=button class=play aria-label=play>&#9654;</button>"
+                          "<div class=bar><i></i></div>"
+                          "<span class=time>0:00 / ");
+                html += durLabel;
+                html += F("</span>"
+                          "<audio preload=none src=\"/audio?f=");
+                html += wav;
+                html += F("\"></audio></div>");
+                html += "<a class=\"btn sm\" href=\"/tmp/stage?f=";
+                html += esc(tmps[i]);
+                html += "\" onclick=\"return confirm('将 ";
+                html += esc(tmps[i]);
+                html += " 加入待同步并识别？')\">处理</a>";
+                html += "<a class=\"btn danger sm\" href=\"/tmp/forget?f=";
+                html += esc(tmps[i]);
+                html += "\" onclick=\"return confirm('删除 ";
+                html += esc(tmps[i]);
+                html += "？')\">删除</a>";
+                html += F("</div></div>");
+            }
+            html += F("</div>");
+        }
+    }
+
     // --- Storage card ---
     html += F("<div class=setup-card><h3>Storage</h3>"
               "<p>SD 余量与记忆数量；Forget 删除卡上文件。</p>");
     {
-        int freePct = 0;
-        uint64_t total = SD_MMC.totalBytes();
-        uint64_t used = SD_MMC.usedBytes();
-        if (total > 0) {
-            uint64_t freeB = total > used ? total - used : 0;
-            freePct = (int)((freeB * 100ULL) / total);
-            if (freePct > 100) freePct = 100;
-        }
+        int freePct = sdFreePctCached();
         html += "<div class=pill style='background:#e2e6ea;color:var(--ink);"
                 "text-transform:none;letter-spacing:0;font-weight:600;margin:0'>";
         html += String(freePct);
@@ -1618,6 +2051,12 @@ static void handleRoot() {
     html += jsString(todayIso[0] ? todayIso : "");
     html += F(";var CAL_EVENTS=");
     html += calEventsJson;
+    html += F(";var CAL_REPEATS=");
+    html += calRepeatsJson;
+    // Only SSIDs reach the browser. The password used to be embedded here
+    // verbatim, handing every saved network credential to anyone who could
+    // load the page once. fillSlot() now leaves the password box empty and
+    // handleWifi() keeps the stored value when the field is blank.
     html += F(";var WIFI=[");
     for (int i = 0; i < kMaxWifiProfiles; i++) {
         WifiProfile wp;
@@ -1625,9 +2064,7 @@ static void handleRoot() {
         if (i) html += ",";
         html += "{\"s\":";
         html += jsString(have ? wp.ssid : "");
-        html += ",\"p\":";
-        html += jsString(have ? wp.pass : "");
-        html += "}";
+        html += ",\"p\":\"\"}";
     }
     html += F("];"
               "function togglePw(){var i=document.getElementById('passin'),"
@@ -1653,7 +2090,11 @@ static void handleRoot() {
               "var el=document.getElementById('v-'+v);if(el)el.classList.toggle('on',v===name);});"
               "document.querySelectorAll('#nav a,#dock [data-go]').forEach(function(a){"
               "a.classList.toggle('on',a.dataset.go===name);});"
-              "if(location.hash!=='#'+name)location.hash=name;"
+              // Persist the tab in ?v= so refresh / phone restore stay put.
+              // Hash alone used to be wiped on boot (forced Today).
+              "try{var u=new URL(location.href);u.searchParams.set('v',name);u.hash='';"
+              "history.replaceState(null,'',u.pathname+u.search+(u.hash||''));}"
+              "catch(e){if(location.hash!=='#'+name)location.hash=name;}"
               "window.scrollTo(0,0);}"
               "document.querySelectorAll('#nav [data-go],#dock [data-go]').forEach(function(a){"
               "a.addEventListener('click',function(e){e.preventDefault();show(a.dataset.go);});});"
@@ -1692,12 +2133,14 @@ static void handleRoot() {
               "var reloadBtn=document.getElementById('reloadBtn');"
               "if(reloadBtn)reloadBtn.addEventListener('click',function(e){"
               "e.preventDefault();reloadNow();});"
-              // Cold open / phone restore must land on Today. Sticky #memories/#setup
-              // from an earlier visit used to reopen the wrong tab. Post-action
-              // redirects pass ?v=… instead of relying on the hash alone.
-              "var boot='today';"
+              // Prefer ?v= (redirects / replaceState), else #hash, else Today.
+              // Forcing Today on every load ignored #setup and bounced Setup→Today
+              // after refresh or when the phone restored the previous tab.
+              "var boot='today',tabs=['today','memories','tasks','calendar','setup'];"
               "try{var qv=new URLSearchParams(location.search).get('v');"
-              "if(qv&&['today','memories','tasks','calendar','setup'].indexOf(qv)>=0)boot=qv;}"
+              "if(qv&&tabs.indexOf(qv)>=0)boot=qv;"
+              "else{var h=(location.hash||'').replace(/^#/,'');"
+              "if(h&&tabs.indexOf(h)>=0)boot=h;}}"
               "catch(e){}"
               "show(boot);"
               "var memKind='all';"
@@ -1810,6 +2253,15 @@ static void handleRoot() {
               "var tag=row.querySelector('.tag-open,.tag-done');"
               "if(tag){tag.className=done?'tag-done':'tag-open';"
               "tag.textContent=done?'Done':'Open';}}"
+              "function paintSeriesAdvance(row,data){"
+              "paintRowDone(row,false);"
+              "if(!data||!data.next){if(data&&data.exhausted)row.remove();return;}"
+              "var nd=row.querySelector('.next-due');"
+              "if(nd)nd.textContent=data.pretty||data.next;"
+              "var rep=row.querySelector('.repeat');"
+              "if(rep&&data.meta)rep.textContent=data.meta;"
+              "var a=row.querySelector('a.check');"
+              "if(a&&data.href){a.setAttribute('href',data.href);row.dataset.ticks=data.href;}}"
               "function resortTaskList(list){"
               "if(!list)return;"
               "var rows=[].slice.call(list.querySelectorAll('.task-row'));"
@@ -1819,39 +2271,129 @@ static void handleRoot() {
               "function tickFetch(url){"
               "var u=url+(url.indexOf('?')>=0?'&':'?')+'ajax=1';"
               "return fetch(u,{credentials:'same-origin'});}"
-              "async function setListAll(listSel,view,wantDone){"
-              "var list=document.querySelector(listSel);"
-              "var rows=[].slice.call(document.querySelectorAll(listSel+' .task-row[data-ticks]'));"
+              // Today: every row is an occurrence toggle. Parallel is fine —
+              // different dues; same-file races are rare for a single day.
+              "async function setTodayAll(wantDone){"
+              "var list=document.querySelector('#today-list');"
+              "var rows=[].slice.call(document.querySelectorAll('#today-list .task-row[data-ticks]'));"
               "var jobs=[];"
               "for(var r=0;r<rows.length;r++){"
-              "var row=rows[r],urls=(row.dataset.ticks||'').split('|').filter(Boolean),"
-              "mask=parseInt(row.dataset.mask||'0',10)||0;"
-              "for(var i=0;i<urls.length;i++){"
-              "var isDone=!!(mask&(1<<i));"
-              "if(isDone===wantDone)continue;"
-              "jobs.push(tickFetch(urls[i]));"
-              "mask^=(1<<i);}"
-              "row.dataset.mask=String(mask);"
+              "var row=rows[r];"
+              "if(row.dataset.series==='1')continue;"
+              "var url=(row.dataset.ticks||'').split('|')[0],"
+              "isDone=row.dataset.done==='1';"
+              "if(!url||isDone===wantDone)continue;"
+              "jobs.push(tickFetch(url));"
               "paintRowDone(row,wantDone);}"
               "resortTaskList(list);"
               "try{await Promise.all(jobs);}catch(e){}}"
+              // Tasks: sequential — two series on one note share a .done file.
+              "document.querySelectorAll('#task-tabs [data-task-tab]').forEach(function(b){"
+              "b.addEventListener('click',function(){"
+              "var tab=b.getAttribute('data-task-tab')||'open';"
+              "document.querySelectorAll('#task-tabs [data-task-tab]').forEach(function(x){"
+              "x.classList.toggle('on',x===b);});"
+              "var open=document.getElementById('task-list-open');"
+              "var done=document.getElementById('task-list-done');"
+              "var bOpen=document.getElementById('task-bulk-open');"
+              "var bDone=document.getElementById('task-bulk-done');"
+              "if(open)open.classList.toggle('hidden',tab!=='open');"
+              "if(done)done.classList.toggle('hidden',tab!=='done');"
+              "if(bOpen)bOpen.classList.toggle('hidden',tab!=='open');"
+              "if(bDone)bDone.classList.toggle('hidden',tab!=='done');"
+              "});});"
+              "async function taskBatchTick(){"
+              "var list=document.querySelector('#task-list-open');if(!list)return;"
+              "var rows=[].slice.call(list.querySelectorAll('.task-row[data-ticks]'));"
+              "var btn=document.querySelector('[data-task-batch=tick]');"
+              "if(btn){btn.disabled=true;btn.classList.add('busy');}"
+              "try{"
+              "for(var i=0;i<rows.length;i++){"
+              "var row=rows[i];"
+              "if(row.classList.contains('tick-busy'))continue;"
+              "var a=row.querySelector('a.check');"
+              "var url=(a&&a.getAttribute('href'))||(row.dataset.ticks||'').split('|')[0];"
+              "if(!url)continue;"
+              "if(row.dataset.series==='1'){"
+              "row.classList.add('tick-busy');"
+              "try{"
+              "var r=await tickFetch(url);"
+              "if(r.status===401){alert('未授权');break;}"
+              "var data=await r.json();"
+              "paintSeriesAdvance(row,data);"
+              "}catch(e){alert('更新失败');break;}"
+              "finally{row.classList.remove('tick-busy');}"
+              "continue;}"
+              "if(row.dataset.done==='1')continue;"
+              "paintRowDone(row,true);"
+              "try{"
+              "var r2=await tickFetch(url);"
+              "if(r2.status===401){paintRowDone(row,false);alert('未授权');break;}"
+              "}catch(e){paintRowDone(row,false);alert('更新失败');break;}"
+              "}"
+              "resortTaskList(list);"
+              "}finally{if(btn){btn.disabled=false;btn.classList.remove('busy');}}"
+              "}"
+              "async function taskBatchUndoOneshots(){"
+              "var list=document.querySelector('#task-list-done');if(!list)return;"
+              "var rows=[].slice.call(list.querySelectorAll('.task-row[data-ticks]'));"
+              "var jobs=[];"
+              "for(var i=0;i<rows.length;i++){"
+              "var row=rows[i];"
+              "if(row.dataset.series==='1'||row.dataset.ended==='1')continue;"
+              "if(row.dataset.done!=='1')continue;"
+              "var url=(row.dataset.ticks||'').split('|')[0];"
+              "if(!url)continue;"
+              "paintRowDone(row,false);"
+              "jobs.push(tickFetch(url));}"
+              "resortTaskList(list);"
+              "try{await Promise.all(jobs);}catch(e){alert('更新失败');}}"
               "document.querySelectorAll('[data-today-all]').forEach(function(b){"
               "b.addEventListener('click',function(){"
-              "setListAll('#today-list','today',b.dataset.todayAll==='done');});});"
-              "document.querySelectorAll('[data-task-all]').forEach(function(b){"
+              "setTodayAll(b.dataset.todayAll==='done');});});"
+              "document.querySelectorAll('[data-task-batch]').forEach(function(b){"
               "b.addEventListener('click',function(){"
-              "setListAll('#task-list','tasks',b.dataset.taskAll==='done');});});"
-              "['#today-list','#task-list'].forEach(function(sel){"
+              "if(b.dataset.taskBatch==='tick')taskBatchTick();"
+              "else if(b.dataset.taskBatch==='undo')taskBatchUndoOneshots();"
+              "});});"
+              "['#today-list','#task-list-open','#task-list-done'].forEach(function(sel){"
               "var list=document.querySelector(sel);if(!list)return;"
+              "function clearCheckPress(){"
+              "list.querySelectorAll('a.check.press').forEach(function(x){x.classList.remove('press');});}"
+              "list.addEventListener('pointerdown',function(e){"
+              "var a=e.target.closest('a.check');"
+              "if(!a||!list.contains(a))return;"
+              "var row=a.closest('.task-row');"
+              "if(row&&row.dataset.series==='1')a.classList.add('press');"
+              "});"
+              "list.addEventListener('pointerup',clearCheckPress);"
+              "list.addEventListener('pointercancel',clearCheckPress);"
+              "list.addEventListener('pointerleave',function(e){"
+              "if(e.target&&e.target.classList&&e.target.classList.contains('check'))"
+              "e.target.classList.remove('press');"
+              "},true);"
               "list.addEventListener('click',function(e){"
               "var a=e.target.closest('a.check');"
               "if(!a||!list.contains(a))return;"
               "e.preventDefault();"
+              "a.classList.remove('press');"
               "var row=a.closest('.task-row');"
-              "if(!row||row.classList.contains('tick-busy'))return;"
+              "if(!row||row.classList.contains('tick-busy')||row.dataset.ended==='1')return;"
               "var url=a.getAttribute('href');if(!url)return;"
-              "var wantDone=row.dataset.done!=='1';"
               "row.classList.add('tick-busy');"
+              "if(row.dataset.series==='1'){"
+              "tickFetch(url).then(function(r){"
+              "if(r.status===401){alert('未授权');return null;}"
+              "return r.json();}).then(function(data){"
+              "if(data){"
+              "if(data.exhausted){row.remove();return;}"
+              "paintSeriesAdvance(row,data);}"
+              "})"
+              ".catch(function(){alert('更新失败');})"
+              ".finally(function(){row.classList.remove('tick-busy');"
+              "a.classList.remove('press');});"
+              "return;}"
+              "var wantDone=row.dataset.done!=='1';"
               "paintRowDone(row,wantDone);"
               "resortTaskList(list);"
               "tickFetch(url).then(function(r){"
@@ -1874,10 +2416,43 @@ static void handleRoot() {
               "var selected=CAL_TODAY||'';"
               "function pad(n){return n<10?'0'+n:''+n;}"
               "function iso(y,m,d){return y+'-'+pad(m+1)+'-'+pad(d);}"
+              "function repeatsOn(dayIso){"
+              "var out=[];(CAL_REPEATS||[]).forEach(function(r){"
+              "if(!r||!r.freq)return;"
+              "if(r.from&&dayIso<r.from)return;if(r.until&&dayIso>r.until)return;"
+              "if(r.freq==='monthly'){"
+              "var mds=(r.monthdays&&r.monthdays.length)?r.monthdays:"
+              "(r.monthday?[r.monthday]:[]);if(!mds.length)return;"
+              "var dayN=parseInt(dayIso.slice(8,10),10);var hit=false;"
+              "for(var mi=0;mi<mds.length;mi++){if((mds[mi]|0)===dayN){hit=true;break;}}"
+              "if(!hit)return;}"
+              "else if(r.freq==='yearly'){"
+              "var ds=(r.dates&&r.dates.length)?r.dates:[];"
+              "if(!ds.length&&r.month&&r.monthday){"
+              "ds=[(r.month<10?'0':'')+r.month+'-'+(r.monthday<10?'0':'')+r.monthday];}"
+              "if(!ds.length)return;var mmdd=dayIso.slice(5,10);var yhit=false;"
+              "for(var yi=0;yi<ds.length;yi++){if(ds[yi]===mmdd){yhit=true;break;}}"
+              "if(!yhit)return;}"
+              "else if(r.freq==='weekly'){"
+              "var map={SU:0,MO:1,TU:2,WE:3,TH:4,FR:5,SA:6};"
+              "var days=r.byDay||[];if(!days.length)return;"
+              "var p=dayIso.split('-');var wd=new Date(+p[0],+p[1]-1,+p[2]).getDay();"
+              "var ok=false;for(var i=0;i<days.length;i++){if(map[days[i]]===wd){ok=true;break;}}"
+              "if(!ok)return;}"
+              "else if(r.freq!=='daily')return;"
+              "var times=r.times&&r.times.length?r.times:[''];"
+              "times.forEach(function(t){out.push({d:dayIso,t:t||'',title:r.title||'',file:r.file||''});});"
+              "});return out;}"
               "function eventsOn(dayIso){"
-              "return (CAL_EVENTS||[]).filter(function(e){return e.d===dayIso;});}"
+              "var rows=(CAL_EVENTS||[]).filter(function(e){return e.d===dayIso;})"
+              ".concat(repeatsOn(dayIso));"
+              "rows.sort(function(a,b){return String(a.t||'').localeCompare(String(b.t||''));});"
+              "return rows;}"
               "function markedDays(){var s={};(CAL_EVENTS||[]).forEach(function(e){"
               "if(e.d&&e.d.indexOf(viewY+'-'+pad(viewM+1))===0)s[parseInt(e.d.slice(8,10),10)]=1;});"
+              "var dim=new Date(viewY,viewM+1,0).getDate();"
+              "for(var day=1;day<=dim;day++){var dayIso=iso(viewY,viewM,day);"
+              "if(repeatsOn(dayIso).length)s[day]=1;}"
               "return s;}"
               "function renderAgenda(){"
               "if(!selected){agendaTitle.textContent='';agendaList.innerHTML='';return;}"
@@ -1932,14 +2507,21 @@ static void handleRoot() {
     // the UI for a second or more when it coincides with a panel refresh, and the
     // numbers are what tell whether the cost is in building the HTML or in the
     // socket.
-    if (took > 300) {
-        Serial.printf("[web] / %u bytes, build %lu ms, total %lu ms\n",
-                      (unsigned)html.length(), (unsigned long)(tSend - tGen),
+    if (took > 200) {
+        Serial.printf("[web] / %u bytes, cards %lu ms, build %lu ms, total %lu ms\n",
+                      (unsigned)html.length(),
+                      (unsigned long)(tAfterCards - tCards),
+                      (unsigned long)(tSend - tGen),
                       (unsigned long)took);
     }
 }
 
 // Streams a card file. Serves both the audio player and the download links.
+//
+// HTML5 <audio> (especially Safari / Chrome on phones) sends Range and expects
+// 206 + Accept-Ranges. Ignoring Range and dumping the whole multi-MB WAV made
+// Setup「未完成录音」look unplayable: the control sat at 0:00 until the full
+// download finished, or failed outright.
 static void handleFile() {
     if (!tokenOk()) { denyAccess(); return; }
     portalTouch();
@@ -1963,17 +2545,74 @@ static void handleFile() {
     if (server.uri() == "/download") {
         server.sendHeader("Content-Disposition", "attachment; filename=\"" + name + "\"");
     }
-    // Always re-read from the card. A cached WAV would keep playing after the
-    // note was forgotten, and these files are small enough that the extra read
-    // is not noticeable.
+
+    const size_t fileSize = f.size();
+    size_t start = 0;
+    size_t end = fileSize ? fileSize - 1 : 0;
+    bool partial = false;
+    if (fileSize && server.hasHeader("Range")) {
+        String range = server.header("Range");
+        // Only the simple form browsers use for media: bytes=START-END / START-
+        if (range.startsWith("bytes=") && range.indexOf(',') < 0) {
+            String spec = range.substring(6);
+            int dash = spec.indexOf('-');
+            if (dash >= 0) {
+                String a = spec.substring(0, dash);
+                String b = spec.substring(dash + 1);
+                size_t rs = a.length() ? (size_t)a.toInt() : 0;
+                size_t re = b.length() ? (size_t)b.toInt() : (fileSize - 1);
+                if (rs < fileSize && re >= rs) {
+                    start = rs;
+                    end = re >= fileSize ? fileSize - 1 : re;
+                    partial = true;
+                } else {
+                    server.sendHeader("Content-Range",
+                                      "bytes */" + String((unsigned)fileSize));
+                    f.close();
+                    server.send(416, "text/plain", "range not satisfiable");
+                    return;
+                }
+            }
+        }
+    }
+
+    const size_t len = fileSize ? (end - start + 1) : 0;
+    server.sendHeader("Accept-Ranges", "bytes");
     server.sendHeader("Cache-Control", "no-store");
-    server.sendHeader("Content-Length", String((unsigned)f.size()));
-    // send() copies the stream in chunks, so a multi-MB WAV never sits in RAM.
-    server.send(200, type, f);
+    if (partial) {
+        server.sendHeader("Content-Range",
+                          "bytes " + String((unsigned)start) + "-" +
+                              String((unsigned)end) + "/" +
+                              String((unsigned)fileSize));
+    }
+    // Empty send() writes headers (with Content-Length from setContentLength);
+    // the body is then pushed in chunks so a 3 MB WAV never sits in RAM.
+    server.setContentLength(len);
+    server.send(partial ? 206 : 200, type, "");
+    if (len) {
+        f.seek(start);
+        WiFiClient client = server.client();
+        uint8_t buf[1024];
+        size_t left = len;
+        while (left && client.connected()) {
+            size_t chunk = left > sizeof(buf) ? sizeof(buf) : left;
+            int n = f.read(buf, chunk);
+            if (n <= 0) break;
+            size_t off = 0;
+            while (off < (size_t)n && client.connected()) {
+                size_t w = client.write(buf + off, (size_t)n - off);
+                if (!w) break;
+                off += w;
+            }
+            if (off < (size_t)n) break;
+            left -= (size_t)n;
+            delay(0);
+        }
+    }
     f.close();
 }
 
-// Toggles one action's completion state.
+// Toggles one rrule-instance completion (keyed by due ISO).
 //
 // The phone/desktop UI uses fetch() and paints the row immediately; those
 // callers pass ajax=1 and get a tiny 204. Plain link clicks still 303 back to
@@ -1985,13 +2624,66 @@ static void handleTick() {
     invalidateRootCache();
     String base = server.arg("f");
     Kind kind = kindFromKey(server.arg("k").c_str());
-    int idx = server.arg("i").toInt();
-    if (base.length()) {
-        bool ok = toggleAction(base.c_str(), kind, idx);
-        Serial.printf("[web] tick %s[%d] -> %s\n", base.c_str(), idx, ok ? "ok" : "failed");
+    String due = server.arg("d");
+    bool series = server.hasArg("series");
+    int ruleIdx = server.hasArg("ri") ? server.arg("ri").toInt() : -1;
+    char nextDue[20] = "";
+    char nextMeta[96] = "";
+    char nextPretty[48] = "";
+    bool ok = false;
+    if (base.length() && due.length()) {
+        if (series) {
+            // Advance one occurrence: mark current done, never toggle off.
+            ok = markOccurrenceDone(base.c_str(), kind, due.c_str());
+            const IndexNote *it = indexNoteByFile(base.c_str());
+            const RruleIndex *rr =
+                (it && ruleIdx >= 0) ? indexRuleAt(it, ruleIdx) : nullptr;
+            if (rr && indexRuleFirstOpenDue(rr, base.c_str(), kind, nextDue, sizeof(nextDue),
+                                            4000)) {
+                ruleSeriesMeta(rr, nextMeta, sizeof(nextMeta));
+                String pretty = prettyDateTime(nextDue, true);
+                strncpy(nextPretty, pretty.length() ? pretty.c_str() : nextDue,
+                        sizeof(nextPretty) - 1);
+            }
+            Serial.printf("[web] series tick %s @ %s -> %s next=%s\n", base.c_str(),
+                          due.c_str(), ok ? "ok" : "failed",
+                          nextDue[0] ? nextDue : "-");
+        } else {
+            ok = toggleOccurrence(base.c_str(), kind, due.c_str());
+            Serial.printf("[web] tick %s @ %s -> %s\n", base.c_str(), due.c_str(),
+                          ok ? "ok" : "failed");
+        }
     }
     server.sendHeader("Cache-Control", "no-store");
     if (server.hasArg("ajax")) {
+        if (series) {
+            String json = "{\"ok\":";
+            json += ok ? "1" : "0";
+            json += ",\"series\":1,\"done\":0";
+            if (nextDue[0]) {
+                json += ",\"next\":";
+                json += jsString(nextDue);
+                json += ",\"pretty\":";
+                json += jsString(nextPretty);
+                json += ",\"meta\":";
+                json += jsString(nextMeta);
+                String href = "/tick?f=";
+                href += base;
+                href += "&k=";
+                href += kindKey(kind);
+                href += "&d=";
+                href += nextDue;
+                href += "&v=tasks&series=1&ri=";
+                href += String(ruleIdx);
+                json += ",\"href\":";
+                json += jsString(href.c_str());
+            } else {
+                json += ",\"next\":\"\",\"exhausted\":1";
+            }
+            json += "}";
+            server.send(200, "application/json; charset=utf-8", json);
+            return;
+        }
         server.send(204);
         return;
     }
@@ -2013,7 +2705,12 @@ static void handleForget() {
     Kind kind = kindFromKey(server.arg("k").c_str());
     if (base.length()) {
         int n = deleteNote(base.c_str(), kind);
-        Serial.printf("[web] forget %s removed %d file(s)\n", base.c_str(), n);
+        if (n < 0) {
+            Serial.printf("[web] forget %s INCOMPLETE: only %d file(s) removed\n",
+                          base.c_str(), -n);
+        } else {
+            Serial.printf("[web] forget %s removed %d file(s)\n", base.c_str(), n);
+        }
     }
     String view = server.arg("v");
     if (!view.length()) view = "memories";
@@ -2021,6 +2718,43 @@ static void handleForget() {
     back += view;
     server.sendHeader("Cache-Control", "no-store");
     server.sendHeader("Location", back);
+    server.send(303);
+}
+
+// Stages one interrupted notes/tmpNNN.wav into pending/ for ASR+LLM.
+static void handleTmpStage() {
+    if (!tokenOk()) { denyAccess(); return; }
+    if (!sameSiteRequest()) { denyAccess(); return; }
+    portalTouch();
+    invalidateRootCache();
+    String base = server.arg("f");
+    if (base.length() && !strncmp(base.c_str(), "tmp", 3)) {
+        char pending[24] = "";
+        int serial = stageTempRecording(base.c_str(), pending, sizeof(pending));
+        if (serial > 0) {
+            Serial.printf("[web] staged %s -> %s\n", base.c_str(), pending);
+        } else {
+            Serial.printf("[web] stage %s failed\n", base.c_str());
+        }
+    }
+    server.sendHeader("Cache-Control", "no-store");
+    server.sendHeader("Location", "/?v=setup");
+    server.send(303);
+}
+
+// Deletes one interrupted tmp recording.
+static void handleTmpForget() {
+    if (!tokenOk()) { denyAccess(); return; }
+    if (!sameSiteRequest()) { denyAccess(); return; }
+    portalTouch();
+    invalidateRootCache();
+    String base = server.arg("f");
+    if (base.length() && !strncmp(base.c_str(), "tmp", 3)) {
+        int n = deleteNote(base.c_str(), Kind::Note);
+        Serial.printf("[web] tmp forget %s removed %d\n", base.c_str(), n);
+    }
+    server.sendHeader("Cache-Control", "no-store");
+    server.sendHeader("Location", "/?v=setup");
     server.send(303);
 }
 
@@ -2119,7 +2853,7 @@ static void handleRotate() {
     netRotateToken();
     String loc = "/?t=";
     loc += accessToken;
-    loc += "#setup";
+    loc += "&v=setup";
     server.sendHeader("Cache-Control", "no-store");
     server.sendHeader("Location", loc);
     server.send(303);
@@ -2135,7 +2869,10 @@ static void startServer() {
     // browser sent the token back correctly, the server never parsed it, and every
     // reload after the first was rejected with a 401. Sec-Fetch-Site is registered
     // for the same reason, so the cross-site guard can see it.
-    static const char *kHeaders[] = {"Cookie", "Sec-Fetch-Site"};
+    // Range: HTML5 audio seeking. Origin/Referer: sameSiteRequest() fallback
+    // when Sec-Fetch-Site is absent (older WebViews).
+    static const char *kHeaders[] = {"Cookie", "Sec-Fetch-Site", "Range", "Origin",
+                                     "Referer"};
     server.collectHeaders(kHeaders, sizeof(kHeaders) / sizeof(kHeaders[0]));
     server.on("/", HTTP_GET, handleRoot);
     server.on("/wifi", HTTP_POST, handleWifi);
@@ -2148,6 +2885,8 @@ static void startServer() {
     server.on("/audio", HTTP_GET, handleFile);
     server.on("/download", HTTP_GET, handleFile);
     server.on("/forget", HTTP_GET, handleForget);
+    server.on("/tmp/stage", HTTP_GET, handleTmpStage);
+    server.on("/tmp/forget", HTTP_GET, handleTmpForget);
     server.on("/tick", HTTP_GET, handleTick);
     server.begin();
     running = true;

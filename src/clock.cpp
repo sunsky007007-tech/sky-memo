@@ -131,11 +131,33 @@ void clockLoop() {
         sntpStarted = true;
     }
     struct tm t;
-    if (localTm(&t)) {
-        bool wasValid = haveDate && haveYear;
-        haveDate = true;
-        haveYear = true;
-        if (!wasValid) writeRtcFromSystem();
+    if (!localTm(&t)) return;
+    haveDate = true;
+    haveYear = true;
+    if (!sntpStarted) return;
+
+    // clockBegin() seeds the system clock from the RTC, so "was the date
+    // valid?" is already true on every RTC-backed cold boot and the old
+    // `if (!wasValid)` branch never ran: an SNTP correction was never written
+    // back and the RTC drift survived every reboot. Instead compare the two
+    // clocks directly -- once SNTP lands they diverge, and writing the system
+    // time into the RTC brings them back together (so this runs at most once
+    // per correction, plus once a day as the RTC drifts).
+    static uint32_t lastCheck = 0;
+    const uint32_t now = millis();
+    if (lastCheck && (uint32_t)(now - lastCheck) < 60000) return;
+    lastCheck = now;
+
+    struct tm rtc;
+    if (!readRtc(&rtc)) return;
+    struct tm sys = t;
+    sys.tm_isdst = -1;
+    struct tm rtcCopy = rtc;
+    rtcCopy.tm_isdst = -1;
+    const long drift = (long)(mktime(&sys) - mktime(&rtcCopy));
+    if (drift > 2 || drift < -2) {
+        writeRtcFromSystem();
+        Serial.printf("[clock] rtc updated from sntp (drift %ld s)\n", drift);
     }
 }
 
@@ -144,10 +166,13 @@ bool clockValid() { return haveDate && haveYear; }
 bool clockDateIso(char *buf, size_t n) {
     struct tm t;
     if (!localTm(&t)) {
-        // Fall back to the RTC date without a trustworthy year.
+        // Without a trustworthy year, "1970-xx-xx" silently mis-maps "today"
+        // against every note. Callers treat an empty buffer as unavailable, so
+        // leave it empty rather than inventing a date.
+        if (!rtcYear) return false;
         struct tm rtc;
         if (!readRtc(&rtc)) return false;
-        snprintf(buf, n, "%04d-%02d-%02d", rtcYear ? rtcYear : 1970, rtc.tm_mon + 1, rtc.tm_mday);
+        snprintf(buf, n, "%04d-%02d-%02d", rtcYear, rtc.tm_mon + 1, rtc.tm_mday);
         return true;
     }
     snprintf(buf, n, "%04d-%02d-%02d", t.tm_year + 1900, t.tm_mon + 1, t.tm_mday);
@@ -164,7 +189,17 @@ const char *clockWeekday() {
 
 bool clockNowIso(char *buf, size_t n) {
     struct tm t;
-    if (!localTm(&t)) return false;
+    if (!localTm(&t)) {
+        // A note recorded before SNTP lands used to get "created":"", which
+        // broke relative-date parsing. The year from the last successful sync
+        // plus the RTC's month/day is a usable timestamp in the meantime.
+        if (!rtcYear) return false;
+        struct tm rtc;
+        if (!readRtc(&rtc)) return false;
+        snprintf(buf, n, "%04d-%02d-%02dT%02d:%02d", rtcYear, rtc.tm_mon + 1,
+                 rtc.tm_mday, rtc.tm_hour, rtc.tm_min);
+        return true;
+    }
     snprintf(buf, n, "%04d-%02d-%02dT%02d:%02d", t.tm_year + 1900, t.tm_mon + 1,
              t.tm_mday, t.tm_hour, t.tm_min);
     return true;

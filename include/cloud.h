@@ -25,6 +25,11 @@ const char *cloudError();
 // Cost and length accounting from the last ASR call, useful on the serial log.
 int cloudLastAudioSeconds();
 
+// Live ASR chunk progress for multi-slice notes (1-based). Both 0 when the
+// current call is a single short POST or ASR is idle. UI shows "ASR n/m".
+int cloudAsrChunk();
+int cloudAsrChunks();
+
 // Raw transcript of the last successful ASR call. Used as the memo title so
 // the notes list has something readable before any JSON parsing exists.
 const char *cloudLastTranscript();
@@ -88,9 +93,10 @@ int cloudReprocessToKind(const char *baseName);
 // Answers a question about what the device already has on the card.
 //
 // Distinct from the note pipeline: there is no audio to upload and nothing gets
-// filed. The note index (titles, summaries, due dates, open actions) is packed
-// into one prompt, so the answer comes from the device's own memory rather than
-// from the model's general knowledge -- which is why the screen caption is
+// filed. The note index (titles, summaries, due dates, open actions, facts) is
+// packed into one prompt; question-matching notes may also include a truncated
+// .txt. The answer comes from the device's own memory rather than from the
+// model's general knowledge -- which is why the screen caption is
 // "FROM MEMORY" and not "ANSWER".
 //
 // The reply is written to outPath as plain text, not JSON: it is prose meant to
@@ -137,12 +143,15 @@ int cloudSpeakTextStreaming(const char *text);
 
 // Starts cloudSpeakTextStreaming() on its own task and returns immediately.
 //
-// Split so the 1840 ms panel refresh can run while synthesis and playback are
-// already under way. Playback blocks for the whole of the audio, so it has to be off
-// the caller's stack for the overlap to mean anything.
+// Part-1 synth + SD cache begins at once; the first I2S write waits until
+// cloudSpeakTextStreamingAllowPlay(). Ask overlaps the download with the panel
+// refresh, then plays from the card (steady; no mid-play OSS stream).
 //
 // Returns 0 when the task started, negative on immediate failure.
 int cloudSpeakTextStreamingStart(const char *text);
+
+// Opens the play gate for a task started by cloudSpeakTextStreamingStart().
+void cloudSpeakTextStreamingAllowPlay();
 
 // Blocks until that task finishes, pumping the web server. Returns its result.
 int cloudSpeakTextStreamingWait();

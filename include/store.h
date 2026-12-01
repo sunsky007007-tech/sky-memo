@@ -1,7 +1,12 @@
 #pragma once
 #include <Arduino.h>
 
-static const int kMaxItems = 48;
+// Compact on-screen catalog row (IndexNote), not a full MemoItem (~1.6 KB).
+// Authoritative copy lives on SD as `/fieldnote/.catalog.idx` (CrossPoint-style).
+// PSRAM holds a grow-on-demand working cache of that catalog + rrule pool.
+// Long fields stay in meta.json and are read when a page actually needs them.
+// Absolute caps are safety rails (PSRAM / uint16 ruleAt), not a planned ceiling.
+static const int kMaxItems = 32767;
 static const int kTitleLen = 72;
 static const int kSummaryLen = 192;
 static const int kTopicsLen = 96;
@@ -32,9 +37,67 @@ struct MemoItem {
     // Newline-separated labels from actions[].action (aligned with dues[]).
     char actions[kActionsLen];
     char facts[kFactsLen];      // newline-separated, reference only
-    uint16_t doneMask;  // bit i = occurrence i Done (actions[i] / dues[i])
+    uint16_t doneMask;  // unused for ticks (legacy); Open/Done is due-keyed in .done
     bool someday;
     Kind kind;
+};
+
+// One recurrence in the RAM pool. 24 bytes, aligned. "Does this fall on a
+// given day?" is computed from these fields, so a daily rule still matches
+// after the first fortnight and after a sleep snapshot.
+// freq: 0 once, 1 daily, 2 weekly, 3 monthly, 4 yearly.
+// byday_mask bit0 = Sunday .. bit6 = Saturday. hour/minute -1 = all-day or fuzzy.
+// count 0 and until_ts 0 both mean "no limit".
+// fuzzy_period: 0 none, 1 MORNING, 2 NOON, 3 AFTERNOON, 4 EVENING, 5 NIGHT.
+struct RruleIndex {
+    uint32_t dtstart_ts;
+    uint32_t until_ts;
+    uint16_t interval;
+    uint16_t count;
+    uint8_t freq;
+    uint8_t byday_mask;
+    int8_t byday_nth;
+    int8_t bymonthday;
+    uint8_t bymonth;
+    int8_t bysetpos;
+    int8_t hour;
+    int8_t minute;
+    uint8_t fuzzy_period;
+    uint8_t task_idx;
+};
+
+static const int kMaxRules = 65535;  // IndexNote.ruleAt is uint16_t
+static const int kRulesPerNote = 12;
+
+// One row of the e-paper catalog. The rules themselves live in one pool;
+// `ruleAt`/`nRules` point into it. `due` is the next time to show.
+struct IndexNote {
+    char file[20];
+    char title[64];
+    char due[20];
+    char created[18];  // recording time, "YYYY-MM-DDTHH:MM"
+    uint16_t ruleAt;
+    uint16_t doneMask;
+    uint16_t durSec;  // wav length in seconds, stored in .catalog.idx
+    uint8_t kind;
+    uint8_t someday;
+    uint8_t nRules;
+};
+
+// Compact recurrence rule for Calendar web (not stored on every MemoItem —
+// that blew the 48-note RAM budget and the loopTask stack).
+struct RepeatRule {
+    bool valid;
+    char freq[12];  // "daily" | "weekly" | "monthly" | "yearly"
+    char from[11];
+    char until[11];
+    char times[48];  // newline-joined HH:MM; empty = all-day
+    char action[kTitleLen];
+    char byDay[28];      // comma-joined MO..SU for weekly; else empty
+    char monthdays[24];  // comma-joined 1..31 for monthly (multi-day)
+    char dates[40];      // comma-joined MM-DD for yearly (multi-date)
+    int monthday;  // legacy single day; 0 when monthdays/dates used
+    int month;     // legacy single month for yearly; else 0
 };
 
 // meta.json primary schedule is actions:[{due,action},...], loaded into the
@@ -56,26 +119,40 @@ void storeSuspend();
 
 // Number of entries filed under `kind`. Kind::Any counts everything.
 int memoCount(Kind kind = Kind::Any);
-const MemoItem *memoAt(Kind kind, int index);
+const IndexNote *memoAt(Kind kind, int index);
+const IndexNote *indexNoteByFile(const char *file);
+
+// Calendar date match from rrule_set (RAM catalog), not from expanded dues[].
+bool indexActiveOnDate(const IndexNote *it, const char *isoDate);
+bool indexHasOccurrenceAfter(const IndexNote *it, const char *isoDate);
+// True when any rrule hits a day in (fromDate+1 .. fromDate+days), inclusive.
+// Used by Ask Week: "未来7天" = tomorrow through today+7, never today.
+bool indexHasOccurrenceInNextDays(const IndexNote *it, const char *fromDate, int days);
+int indexHitsOnDate(const IndexNote *it, const char *isoDate, char dues[][20], int maxOut);
+// Collect dues for fromDate+1 .. fromDate+days (chronological). Returns count.
+int indexHitsInNextDays(const IndexNote *it, const char *fromDate, int days,
+                        char dues[][20], int maxOut);
 
 bool addMemo(const char *file, const char *title, Kind kind, const char *due = "",
              bool someday = false, const char *summary = "", const char *topics = "",
              const char *actions = "", const char *facts = "", const char *created = "",
              const char *dues = "");
 
-// True when `due` or any `dues` entry falls on the given YYYY-MM-DD.
+// True when this note has a calendar rrule that hits YYYY-MM-DD.
 bool memoActiveOnDate(const MemoItem *m, const char *isoDate);
 
-// Ticks or unticks one action of a note and persists the change.
-//
-// Open/Done for the web & phone Today/Tasks UI. Stored in <base>.done as a
-// decimal bitmask. Bit i means occurrence i is Done: preferably actions[i]
-// paired with dues[i]; legacy timed-only notes use dues[i]. Kept out of
-// meta.json so a rewrite cannot trash fields.
-bool toggleAction(const char *base, Kind kind, int actionIndex);
+// Open/Done for web Today/Tasks. Stored in <base>.done as newline-separated
+// occurrence keys (YYYY-MM-DD or YYYY-MM-DDTHH:MM) from rrule hits. Kept out
+// of meta.json so a rewrite cannot trash ticks.
+bool occurrenceIsDone(const char *base, Kind kind, const char *dueIso);
+bool toggleOccurrence(const char *base, Kind kind, const char *dueIso);
+// Mark one occurrence done (no toggle-off). True when the key was newly added.
+bool markOccurrenceDone(const char *base, Kind kind, const char *dueIso);
 
-// Reads the persisted Open/Done mask for a note (0 = all Open).
+// Legacy decimal bitmask reader (always 0 for new files). Kept so older call
+// sites compile; new UI must use occurrenceIsDone.
 uint16_t doneMaskOf(const char *base, Kind kind);
+bool toggleAction(const char *base, Kind kind, int actionIndex);
 
 bool sdReady();
 const char *sdRoot();
@@ -114,6 +191,17 @@ void pendingPath(char *out, size_t n, const char *base, const char *ext);
 // pendingNNN name. Writes the new base into outBase. Returns the serial or -1.
 int stageToPending(const char *tmpBase, char *outBase, size_t n);
 
+// Manually stages notes/tmpNNN.wav (interrupted takes) into pending/.
+// Not called on boot: the user must confirm (console `u tmp` or the web UI)
+// before upload. Returns how many were staged; call scanAudioFiles() afterwards.
+int recoverTempRecordings();
+
+// Lists interrupted notes/tmpNNN stems (without .wav), newest-ish disk order.
+int listTempRecordings(char out[][24], int maxOut);
+
+// Stages one tmp stem into pending/. Returns the pending serial, or -1.
+int stageTempRecording(const char *tmpBase, char *outPending, size_t n);
+
 // How many times processing this pending note has failed.
 int pendingFailures(const char *base);
 
@@ -124,10 +212,16 @@ int bumpPendingFailures(const char *base);
 int markPendingFailed(const char *base, char *outBase, size_t n);
 
 // Collects pending base names, sorted by serial. Returns how many there are.
+// Auto-queue only — does not include failed*.
 int listPending(char out[][24], int maxOut);
 
 // Number of pending notes waiting to be uploaded.
 int pendingCount();
+
+// Sync screen / web: pending* first, then failed* (given-up recordings that
+// still have audio on the card). Queue draining still uses listPending only.
+int listSyncQueue(char out[][24], int maxOut);
+int syncQueueCount();
 
 // Renames existing notes to the <kind><NNN> scheme without moving them. Used
 // once to bring an older card in line; returns how many were renamed.
@@ -157,6 +251,34 @@ int countCardNotes();
 // Does not use the in-RAM list, so it still works after that list is full.
 bool loadNoteMeta(Kind kind, const char *stem, MemoItem *out);
 
+// Reads only the optional meta.repeat object. Used by the Calendar page so it
+// can paint every day in from..until without embedding hundreds of dues.
+bool loadNoteRepeat(Kind kind, const char *stem, RepeatRule *out);
+
+// Projects a filing document that contains "tasks" into the aligned due /
+// dues / actions buffers the Today list already reads. Returns false when
+// the document has no tasks array (legacy actions/repeat notes).
+bool projectTasksBody(const String &body, char *due, size_t dueN, char *dues, size_t duesN,
+                      char *actions, size_t actionsN);
+
+// Calendar paint for notes filed with tasks[]. Recurring tasks become one
+// RepeatRule each (capped at maxOut). One-shot tasks are newline-joined into
+// shotDues/shotActs. *hasTasks is set when the array is present, including
+// when it is empty. Returns the number of recurring rules.
+int loadNoteSchedules(Kind kind, const char *stem, RepeatRule *out, int maxOut,
+                      char *shotDues, size_t shotDuesN, char *shotActs, size_t shotActsN,
+                      bool *hasTasks);
+
+// Newline-joined tasks[].human_readable_summary from meta.json. Used by the
+// Memories card so a recurring note shows one line per logical task instead of
+// every expanded occurrence. Returns how many non-empty summaries were copied.
+int loadTaskHumanSummaries(Kind kind, const char *stem, char *out, size_t n);
+
+// Reads /fieldnote/pending/<base>.meta.json into a MemoItem. Used when ASR+LLM
+// already succeeded but fileNoteAs failed: the queue can rename without calling
+// the cloud again. Returns false when the sidecar is missing or unreadable.
+bool loadPendingMeta(const char *base, MemoItem *out);
+
 void listNoteFiles(Print &out);
 void dumpNoteFile(Print &out, const char *name, size_t maxBytes);
 void parseAsrFile(Print &out, const char *name);
@@ -174,11 +296,47 @@ int deleteNote(const char *base, Kind kind);
 // position, keeping screen and card consistent after deletions.
 int serialOf(const char *base);
 
-// Upcoming commitments (due today or later) and open todos, for the home
-// screen counters. `kindKeyName` is "calendar" or "todo".
+// Home TODAY counters. `calendar` counts every calendar task that falls on
+// today (one rrule / one-shot per hit, matching web Today rows). `todo` counts
+// every undated todo task (dtstart null / no schedule), one per tasks[] row.
 int todayCount(const char *kindKeyName);
 
-// Today's items for a kind, in list order. Used by the home-screen drill-down
-// so the counters can be opened and stepped through. Returns the number of
-// items written into `out`, at most maxOut.
-int todayItems(Kind kind, const MemoItem **out, int maxOut);
+// Today's notes of a kind (one row per note). Web Today uses this as the
+// calendar candidate set, then splits each note into per-task rows.
+int todayItems(Kind kind, const IndexNote **out, int maxOut);
+
+// One calendar task that falls on today, or one undated todo task.
+// `itemAt` indexes the RAM catalog. `due` is empty for undated todos.
+struct TodayTask {
+    uint16_t itemAt;
+    char due[20];
+};
+
+// Undated todo tasks for Home TODOS drill-down (same set as todayCount("todo")).
+int fillUndatedTodoTasks(TodayTask *out, int maxOut);
+
+const IndexNote *indexNoteAt(int i);
+const RruleIndex *indexRuleAt(const IndexNote *it, int i);
+
+// Wav length in seconds from the catalog. 0 when the file is empty or unknown.
+int indexWavDurationSec(const char *file);
+
+// One rrule / one-shot against YYYY-MM-DD. Writes due as YYYY-MM-DD or
+// YYYY-MM-DDTHH:MM when the rule carries a clock time.
+bool indexRuleHitsDate(const RruleIndex *r, const char *isoDate);
+void indexRuleDueOnDate(const RruleIndex *r, const char *isoDate, char *out, size_t n);
+// First due on or after fromDay (inclusive). False when none within maxDays.
+bool indexRuleNextDue(const RruleIndex *r, const char *fromDay, char *out, size_t n,
+                      int maxDays = 366);
+// First incomplete due for a series, walking from the rule start (skips keys
+// already in <base>.done). Used by web Tasks advance-on-click.
+bool indexRuleFirstOpenDue(const RruleIndex *r, const char *base, Kind kind, char *out,
+                           size_t n, int maxDays = 4000);
+
+// Fills today's calendar tasks, sorted by due. Same hit rule as web Today:
+// every calendar task on the card whose date is today. Returns the count.
+int fillTodayCalendarTasks(TodayTask *out, int maxOut);
+
+// Upcoming calendar task instances from rrules (not the 16-row dues window).
+// Days covered: today .. today+daySpan-1. Sorted by due. Caps at maxOut.
+int fillUpcomingCalendarTasks(TodayTask *out, int maxOut, int daySpan);

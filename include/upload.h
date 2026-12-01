@@ -26,8 +26,13 @@ public:
 
 private:
     bool refill();
+    // Open the WAV only when the base64 phase starts, so TLS can handshake
+    // without an SD file handle competing for RAM (that showed up as
+    // HTTPC_ERROR_CONNECTION_REFUSED with ~50 KB free heap).
+    bool ensureFile();
 
     File _file;
+    String _path;
     String _pre;
     String _suf;
     size_t _preLen = 0;

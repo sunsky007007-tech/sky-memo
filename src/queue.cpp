@@ -40,7 +40,15 @@ const char *queueSyncStage() {
     if (syncJustSaved) return "SAVED";
     switch (syncStageStep) {
     case 1: return "UPLOADING";
-    case 2: return "TRANSCRIBING";
+    case 2:
+        // Long notes: show which slice is in flight so a multi-minute ASR does
+        // not look frozen on a single TRANSCRIBING label.
+        if (cloudAsrChunks() > 1) {
+            static char buf[16];
+            snprintf(buf, sizeof(buf), "ASR %d/%d", cloudAsrChunk(), cloudAsrChunks());
+            return buf;
+        }
+        return "TRANSCRIBING";
     case 3: return "ORGANIZING";
     case 4: return "SAVING";
     default: return "SYNCING";
@@ -62,6 +70,33 @@ bool queueBusy() { return busy; }
 
 int queuePending() { return pendingCount(); }
 
+// Completes a pending note that already has .meta.json (ASR+LLM done earlier)
+// by renaming only — no cloud calls. Returns:
+//   1  filed into a box
+//   0  no meta yet (caller should run the pipeline)
+//  -1  meta present but rename failed (caller bumps failures)
+static int fileReadyPending(const char *base) {
+    MemoItem note;
+    if (!loadPendingMeta(base, &note)) return 0;
+
+    Kind target = note.kind;
+    if (target != Kind::Calendar && target != Kind::Todo && target != Kind::Note) {
+        target = Kind::Note;
+    }
+    syncStageStep = 4;  // SAVING — the only step left
+    char filed[24] = "";
+    if (fileNoteAs(base, target, filed, sizeof(filed)) <= 0) {
+        Serial.printf("[queue] %s rename-only failed (meta already present)\n", base);
+        return -1;
+    }
+    Serial.printf("[queue] %s -> %s/%s (rename only, skipped ASR/LLM)\n", base,
+                  kindFolder(target), filed);
+    addMemo(filed, note.title[0] ? note.title : filed, target, note.due, note.someday,
+            note.summary, note.topics, note.actions, note.facts, note.created, note.dues);
+    cloudExpandExtraDues(target, note.title);
+    return 1;
+}
+
 // Processes one pending note. Returns true when the queue should keep going.
 static bool processOne() {
     char names[16][24];
@@ -80,8 +115,6 @@ static bool processOne() {
         return true;
     }
 
-    if (!netOnline() || !keyConfigured()) return false;
-
     char wav[80];
     pendingPath(wav, sizeof(wav), base, ".wav");
     if (!SD_MMC.exists(wav)) {
@@ -91,13 +124,35 @@ static bool processOne() {
         return true;
     }
 
-    Serial.printf("[queue] retrying %s (attempt %d)\n", base, tries + 1);
-    syncStageStep = 1;      // UPLOADING until the first callback arrives
+    // If a previous pass already paid for ASR+LLM but fileNoteAs failed, only
+    // retry the rename. Needs no network and must not re-bill the APIs.
+    int filedOnly = fileReadyPending(base);
+    if (filedOnly == 1) {
+        syncJustSaved = true;
+        return true;
+    }
+    if (filedOnly < 0) {
+        int now = bumpPendingFailures(base);
+        Serial.printf("[queue] %s filing retry failed (%d/%d)\n", base, now, kMaxTries);
+        return true;
+    }
+
+    if (!netOnline() || !keyConfigured()) return false;
+
+    // .txt means ASR already finished (LLM may still be missing). Skip the
+    // upload/ASR bill and only re-run organizing when needed.
+    char txt[80];
+    pendingPath(txt, sizeof(txt), base, ".txt");
+    const bool skipAsr = SD_MMC.exists(txt);
+
+    Serial.printf("[queue] retrying %s (attempt %d%s)\n", base, tries + 1,
+                  skipAsr ? ", skip ASR" : "");
+    syncStageStep = skipAsr ? 3 : 1;
     // Drop any sticky recording timestamp from a previous note. Without this,
     // cloudProcessNote keeps the last createdAt (it only reloads when empty) and
     // relative dates for note N+1 resolve against note N's day.
     cloudSetCreatedAt("");
-    int rc = cloudProcessNoteOnTask(wav, base, onStage);
+    int rc = cloudProcessNoteOnTask(wav, base, onStage, skipAsr);
     if (rc != 0) {
         int now = bumpPendingFailures(base);
         Serial.printf("[queue] %s failed (%d/%d): %s\n", base, now, kMaxTries, cloudError());
@@ -114,7 +169,13 @@ static bool processOne() {
                 cloudLastFacts(), cloudCreatedAt(), cloudLastDues());
         cloudExpandExtraDues(target, cloudLastTitle());
     } else {
-        Serial.printf("[queue] %s filed but rename failed\n", base);
+        // ASR + LLM already succeeded, but the note is still in pending/. Do not
+        // report success: without a failure bump this note would be retried every
+        // 30 s forever. Next pass hits fileReadyPending() and renames only.
+        int now = bumpPendingFailures(base);
+        Serial.printf("[queue] %s filed but rename failed (%d/%d), kept pending\n",
+                      base, now, kMaxTries);
+        return true;
     }
     // One note done. Flag it so the progress screen can show SAVED rather than
     // jumping straight from SAVING to the next item, which looked like the final

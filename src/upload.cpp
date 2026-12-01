@@ -30,14 +30,14 @@ static size_t b64Encode(const uint8_t *in, size_t n, uint8_t *out) {
 
 bool Base64WavBody::begin(const String &wavPath, const String &prefix, const String &suffix) {
     close();
-    _file = SD_MMC.open(wavPath.c_str(), FILE_READ);
-    if (!_file) return false;
+    // Size only: keep the handle closed through the TLS handshake.
+    File probe = SD_MMC.open(wavPath.c_str(), FILE_READ);
+    if (!probe) return false;
+    _rawTotal = probe.size();
+    probe.close();
+    if (_rawTotal < 2) return false;
 
-    _rawTotal = _file.size();
-    if (_rawTotal < 2) {
-        close();
-        return false;
-    }
+    _path = wavPath;
     _rawRead = 0;
     _pre = prefix;
     _suf = suffix;
@@ -53,8 +53,16 @@ bool Base64WavBody::begin(const String &wavPath, const String &prefix, const Str
     return true;
 }
 
+bool Base64WavBody::ensureFile() {
+    if (_file) return true;
+    if (!_path.length()) return false;
+    _file = SD_MMC.open(_path.c_str(), FILE_READ);
+    return (bool)_file;
+}
+
 void Base64WavBody::close() {
     if (_file) _file.close();
+    _path = "";
     _stageLen = 0;
     _stagePos = 0;
 }
@@ -90,6 +98,7 @@ bool Base64WavBody::refill() {
                 _phaseOff = 0;
                 continue;
             }
+            if (!ensureFile()) return false;
             size_t rawLeft = _rawTotal - _rawRead;
             size_t rawWant = (sizeof(_stage) / 4) * 3;
             if (rawWant > rawLeft) rawWant = rawLeft;

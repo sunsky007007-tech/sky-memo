@@ -40,7 +40,11 @@ static void freeSpace() {
 static void usage() {
     Serial.println("commands: l=list  a=del audio  s=del sidecars  x=del all  d=space");
     Serial.println("          c <file>=show  p <file>=parse  r <base|all>=reprocess LLM (skip ASR)");
-    Serial.println("          n=rename  q=pending queue  t=selftest  w=clock  wr=reset rtc");
+    Serial.println("          n=rename  q=pending queue  u tmp=stage interrupted tmp*.wav");
+    Serial.println("          u fake=copy a note wav to tmp990  u repeat=demo daily medicine");
+    Serial.println("          u monthdays=demo monthly 1+15  u yeardates=demo yearly 03-12+10-01");
+    Serial.println("          u failedNNN=restore failed");
+    Serial.println("          t=selftest  w=clock  wr=reset rtc");
     Serial.println("          i=net info  ?=scan wifi  j=reset wifi creds  k=probe");
     Serial.println("          R=repaint  e=epd test  h=loop heartbeat  g=key levels");
     Serial.println("          T=access token  Tr=rotate token  z=idle timeout");
@@ -448,6 +452,301 @@ static void run(const char *cmd) {
             queueLoop();
             Serial.printf("now %d pending\n", pendingCount());
         }
+    } else if (cmd[0] == 'u' && (cmd[1] == 0 || cmd[1] == ' ')) {
+        // "u tmp"       stages interrupted notes/tmpNNN.wav into pending/
+        // "u failed006" puts a given-up note back into the pending queue
+        const char *stem = cmd + 1;
+        while (*stem == ' ') stem++;
+        if (!stem[0]) {
+            Serial.println("usage: u tmp | u fake | u repeat | u failedNNN");
+            return;
+        }
+        if (!strcmp(stem, "tmp")) {
+            int n = recoverTempRecordings();
+            if (n < 0) Serial.println("no SD card");
+            else if (n == 0) Serial.println("no notes/tmp*.wav to stage");
+            else {
+                scanAudioFiles();
+                Serial.printf("staged %d tmp recording(s) into pending/; run q to drain\n", n);
+            }
+            return;
+        }
+        if (!strcmp(stem, "fake")) {
+            // Demo for Setup「未完成录音」: copy an existing note wav → tmp990.wav
+            // so play/处理/删除 can be tried with real audio (not silence).
+            if (!sdReady()) {
+                Serial.println("no SD card");
+                return;
+            }
+            SD_MMC.mkdir("/fieldnote");
+            SD_MMC.mkdir("/fieldnote/notes");
+            const char *dst = "/fieldnote/notes/tmp990.wav";
+
+            // Prefer the largest finished note*.wav (skip tmp* / tts).
+            char srcPath[96] = {0};
+            size_t bestSize = 0;
+            File dir = SD_MMC.open("/fieldnote/notes");
+            if (dir) {
+                File entry = dir.openNextFile();
+                while (entry) {
+                    const char *nm = entry.name();
+                    const char *base = nm;
+                    const char *slash = strrchr(nm, '/');
+                    if (slash && slash[1]) base = slash + 1;
+                    size_t len = strlen(base);
+                    bool isWav = len > 4 && !strcasecmp(base + len - 4, ".wav");
+                    bool skip = !strncmp(base, "tmp", 3) || !strcasecmp(base, "tts.wav");
+                    size_t sz = entry.size();
+                    if (isWav && !skip && !entry.isDirectory() && sz > bestSize) {
+                        bestSize = sz;
+                        snprintf(srcPath, sizeof(srcPath), "/fieldnote/notes/%s", base);
+                    }
+                    entry.close();
+                    entry = dir.openNextFile();
+                }
+                if (entry) entry.close();
+                dir.close();
+            }
+            if (!srcPath[0]) {
+                Serial.println("no notes/*.wav to copy; record one first");
+                return;
+            }
+
+            SD_MMC.remove(dst);
+            File in = SD_MMC.open(srcPath, FILE_READ);
+            if (!in) {
+                Serial.printf("cannot open %s\n", srcPath);
+                return;
+            }
+            File out = SD_MMC.open(dst, FILE_WRITE);
+            if (!out) {
+                in.close();
+                Serial.println("cannot write tmp990.wav");
+                return;
+            }
+            uint8_t buf[1024];
+            size_t total = 0;
+            while (true) {
+                int n = in.read(buf, sizeof(buf));
+                if (n <= 0) break;
+                if ((int)out.write(buf, n) != n) {
+                    in.close();
+                    out.close();
+                    SD_MMC.remove(dst);
+                    Serial.println("copy failed");
+                    return;
+                }
+                total += (size_t)n;
+            }
+            in.close();
+            out.close();
+            Serial.printf("copied %s -> %s (%u bytes); open Setup on the web UI\n",
+                          srcPath, dst, (unsigned)total);
+            return;
+        }
+        if (!strcmp(stem, "repeat")) {
+            // Demo: one calendar note with repeat daily 08:00/20:00 for ~1 year.
+            // meta stores the rule; load expands a short window into dues/actions.
+            if (!sdReady()) {
+                Serial.println("no SD card");
+                return;
+            }
+            SD_MMC.mkdir("/fieldnote");
+            SD_MMC.mkdir("/fieldnote/calendar");
+            int serial = nextSerialForKind(Kind::Calendar);
+            char base[24];
+            snprintf(base, sizeof(base), "calendar%03d", serial);
+            char wavPath[80], metaPath[80], txtPath[80];
+            notePath(wavPath, sizeof(wavPath), Kind::Calendar, base, ".wav");
+            notePath(metaPath, sizeof(metaPath), Kind::Calendar, base, ".meta.json");
+            notePath(txtPath, sizeof(txtPath), Kind::Calendar, base, ".txt");
+
+            char today[16] = "";
+            clockDateIso(today, sizeof(today));
+            if (!today[0]) strcpy(today, "2026-11-18");
+            char until[16];
+            // ~365 days ahead: same month/day next year.
+            int y = atoi(today), mo = atoi(today + 5), d = atoi(today + 8);
+            y += 1;
+            snprintf(until, sizeof(until), "%04d-%02d-%02d", y, mo, d);
+            until[10] = 0;
+
+            // Tiny silence WAV so the note appears in lists.
+            const uint32_t rate = 16000;
+            const uint32_t samples = rate / 2;
+            const uint32_t dataBytes = samples * 2;
+            File wf = SD_MMC.open(wavPath, FILE_WRITE);
+            if (!wf) {
+                Serial.println("cannot write demo wav");
+                return;
+            }
+            uint8_t hdr[44] = {
+                'R','I','F','F', 0,0,0,0, 'W','A','V','E', 'f','m','t',' ',
+                16,0,0,0, 1,0, 1,0, 0x80,0x3E,0,0, 0x00,0x7D,0,0, 2,0, 16,0,
+                'd','a','t','a', 0,0,0,0};
+            uint32_t riff = 36 + dataBytes;
+            hdr[4] = riff & 0xFF; hdr[5] = (riff >> 8) & 0xFF;
+            hdr[6] = (riff >> 16) & 0xFF; hdr[7] = (riff >> 24) & 0xFF;
+            hdr[40] = dataBytes & 0xFF; hdr[41] = (dataBytes >> 8) & 0xFF;
+            hdr[42] = (dataBytes >> 16) & 0xFF; hdr[43] = (dataBytes >> 24) & 0xFF;
+            wf.write(hdr, 44);
+            uint8_t zero[256];
+            memset(zero, 0, sizeof(zero));
+            uint32_t left = dataBytes;
+            while (left) {
+                size_t chunk = left > sizeof(zero) ? sizeof(zero) : left;
+                wf.write(zero, chunk);
+                left -= chunk;
+            }
+            wf.close();
+
+            File mf = SD_MMC.open(metaPath, FILE_WRITE);
+            if (!mf) {
+                Serial.println("cannot write demo meta");
+                return;
+            }
+            mf.printf(
+                "{\"title\":\"每天早晚吃药\",\"kind\":\"calendar\",\"due\":\"%sT08:00\","
+                "\"someday\":false,\"summary\":\"一年内每天上午8点和晚上8点服药。\","
+                "\"topics\":[\"健康\",\"吃药\"],\"actions\":[],\"facts\":[],\"dues\":[],"
+                "\"created\":\"%sT12:00\","
+                "\"repeat\":{\"freq\":\"daily\",\"times\":[\"08:00\",\"20:00\"],"
+                "\"from\":\"%s\",\"until\":\"%s\",\"action\":\"吃药\"}}",
+                today, today, today, until);
+            mf.close();
+
+            File tf = SD_MMC.open(txtPath, FILE_WRITE);
+            if (tf) {
+                tf.println("请帮我记一下，从今天起一年内，每天早上八点、晚上八点吃药。");
+                tf.close();
+            }
+
+            // Do not scanAudioFiles() here: Meta (~1.7 KB) on top of this
+            // command's stack overflows loopTask (canary). User runs S / reboot.
+            Serial.printf("wrote %s with repeat daily 08:00/20:00 %s..%s; "
+                          "run S (or reboot) then check Home CALENDAR / web Today\n",
+                          base, today, until);
+            return;
+        }
+        if (!strcmp(stem, "monthdays") || !strcmp(stem, "yeardates")) {
+            if (!sdReady()) {
+                Serial.println("no SD card");
+                return;
+            }
+            SD_MMC.mkdir("/fieldnote");
+            SD_MMC.mkdir("/fieldnote/calendar");
+            int serial = nextSerialForKind(Kind::Calendar);
+            char base[24];
+            snprintf(base, sizeof(base), "calendar%03d", serial);
+            char wavPath[80], metaPath[80], txtPath[80];
+            notePath(wavPath, sizeof(wavPath), Kind::Calendar, base, ".wav");
+            notePath(metaPath, sizeof(metaPath), Kind::Calendar, base, ".meta.json");
+            notePath(txtPath, sizeof(txtPath), Kind::Calendar, base, ".txt");
+
+            char today[16] = "";
+            clockDateIso(today, sizeof(today));
+            if (!today[0]) strcpy(today, "2026-11-21");
+            char until[16];
+            int y = atoi(today), mo = atoi(today + 5), d = atoi(today + 8);
+            bool yearly = !strcmp(stem, "yeardates");
+            snprintf(until, sizeof(until), "%04d-%02d-%02d", y + (yearly ? 10 : 1), mo, d);
+
+            const uint32_t rate = 16000;
+            const uint32_t samples = rate / 2;
+            const uint32_t dataBytes = samples * 2;
+            File wf = SD_MMC.open(wavPath, FILE_WRITE);
+            if (!wf) {
+                Serial.println("cannot write demo wav");
+                return;
+            }
+            uint8_t hdr[44] = {
+                'R','I','F','F', 0,0,0,0, 'W','A','V','E', 'f','m','t',' ',
+                16,0,0,0, 1,0, 1,0, 0x80,0x3E,0,0, 0x00,0x7D,0,0, 2,0, 16,0,
+                'd','a','t','a', 0,0,0,0};
+            uint32_t riff = 36 + dataBytes;
+            hdr[4] = riff & 0xFF; hdr[5] = (riff >> 8) & 0xFF;
+            hdr[6] = (riff >> 16) & 0xFF; hdr[7] = (riff >> 24) & 0xFF;
+            hdr[40] = dataBytes & 0xFF; hdr[41] = (dataBytes >> 8) & 0xFF;
+            hdr[42] = (dataBytes >> 16) & 0xFF; hdr[43] = (dataBytes >> 24) & 0xFF;
+            wf.write(hdr, 44);
+            uint8_t zero[256];
+            memset(zero, 0, sizeof(zero));
+            uint32_t left = dataBytes;
+            while (left) {
+                size_t chunk = left > sizeof(zero) ? sizeof(zero) : left;
+                wf.write(zero, chunk);
+                left -= chunk;
+            }
+            wf.close();
+
+            File mf = SD_MMC.open(metaPath, FILE_WRITE);
+            if (!mf) {
+                Serial.println("cannot write demo meta");
+                return;
+            }
+            if (yearly) {
+                mf.printf(
+                    "{\"title\":\"每年两个纪念日\",\"kind\":\"calendar\",\"due\":\"%s\","
+                    "\"someday\":false,\"summary\":\"每年3月12日与10月1日提醒。\","
+                    "\"topics\":[\"纪念日\"],\"actions\":[],\"facts\":[],\"dues\":[],"
+                    "\"created\":\"%sT12:00\","
+                    "\"repeat\":{\"freq\":\"yearly\",\"times\":[],\"byDay\":null,"
+                    "\"monthdays\":null,\"dates\":[\"03-12\",\"10-01\"],"
+                    "\"monthday\":null,\"month\":null,"
+                    "\"from\":\"%s\",\"until\":\"%s\",\"action\":\"纪念日\"}}",
+                    today, today, today, until);
+            } else {
+                mf.printf(
+                    "{\"title\":\"每月1号和15号交房租\",\"kind\":\"calendar\",\"due\":\"%s\","
+                    "\"someday\":false,\"summary\":\"每月1日与15日交房租。\","
+                    "\"topics\":[\"房租\"],\"actions\":[],\"facts\":[],\"dues\":[],"
+                    "\"created\":\"%sT12:00\","
+                    "\"repeat\":{\"freq\":\"monthly\",\"times\":[],\"byDay\":null,"
+                    "\"monthdays\":[1,15],\"dates\":null,\"monthday\":null,\"month\":null,"
+                    "\"from\":\"%s\",\"until\":\"%s\",\"action\":\"交房租\"}}",
+                    today, today, today, until);
+            }
+            mf.close();
+
+            File tf = SD_MMC.open(txtPath, FILE_WRITE);
+            if (tf) {
+                if (yearly)
+                    tf.println("以后每年的三月十二号和十月一号都要提醒我纪念日。");
+                else
+                    tf.println("以后每月一号和十五号要交房租。");
+                tf.close();
+            }
+            Serial.printf("wrote %s with repeat %s; run S (or reboot)\n", base,
+                          yearly ? "yearly dates=03-12,10-01" : "monthly monthdays=1,15");
+            return;
+        }
+        if (strncmp(stem, "failed", 6) != 0) {
+            Serial.println("usage: u tmp | u fake | u repeat | u monthdays | u yeardates | u failedNNN");
+            return;
+        }
+        char newBase[24];
+        int serial = 1;
+        for (; serial <= 999; serial++) {
+            snprintf(newBase, sizeof(newBase), "pending%03d", serial);
+            char probe[80];
+            snprintf(probe, sizeof(probe), "/fieldnote/pending/%s.wav", newBase);
+            if (!SD_MMC.exists(probe)) break;
+        }
+        if (serial > 999) {
+            Serial.println("no free pending slot");
+            return;
+        }
+        static const char *exts[] = {".wav", ".txt", ".json", ".asr.json", ".asr.parts",
+                                     ".meta.json", ".tries"};
+        int moved = 0;
+        for (const char *ext : exts) {
+            char src[80], dst[80];
+            snprintf(src, sizeof(src), "/fieldnote/pending/%s%s", stem, ext);
+            snprintf(dst, sizeof(dst), "/fieldnote/pending/%s%s", newBase, ext);
+            if (SD_MMC.exists(src) && SD_MMC.rename(src, dst)) moved++;
+        }
+        Serial.printf("restored %s -> %s (%d file(s)); run q to drain\n", stem, newBase,
+                      moved);
     } else if (!strcmp(cmd, "n")) {
         // "n" renames existing notes to the <kind><NNN> scheme.
         int n = renameToKindScheme();
