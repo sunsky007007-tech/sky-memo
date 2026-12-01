@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Runs filing-test-cases.md against the real filing request.
+"""Runs docs/归档测试用例.md scenarios against the real filing request.
 
 The system prompt and json_schema are taken from src/cloud.cpp (FILING raw
 string and the response_format literal), so what is tested is what the

@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Runs filing-test-cases.md through the real device pipeline over serial.
+"""Runs docs/归档测试用例.md scenarios through the real device pipeline over serial.
 
 For each case:
   1. wfile fxNNN.wav / .txt / .meta.json   (transcript = the spoken sentence,

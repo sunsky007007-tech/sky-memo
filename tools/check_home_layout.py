@@ -1,17 +1,17 @@
 #!/usr/bin/env python3
 """Check the home screen layout for vertical overlaps.
 
-The home screen now carries three selectable rows (CALENDAR, TODO, MENU) below
-a TODAY heading, plus a status line. Each row draws a highlight box slightly
-taller than its text, so the boxes can collide even when the baselines look
-fine. This computes the actual bands.
+The home screen carries three selectable rows (TASKS, TODOS, MENU) below a
+TODAY heading. There is no footer gesture line. Each row draws a highlight box
+slightly taller than its text, so the boxes can collide even when the baselines
+look fine. This computes the actual bands (keep in sync with src/ui.cpp).
 """
 import sys
 
 H = 200
 
-# Header band, from ui.cpp: "NOTE" in FreeSansBold9pt7b at baseline 28, the Wi-Fi
-# icon right-aligned to 150 at y=3, and the battery at x=158.
+# Header band, from ui.cpp: brand "SKY" in FreeSansBold9pt7b at baseline 28,
+# Wi-Fi right-aligned, battery beside it.
 HEADER_BASELINE = 28
 HEADER_ASCENT = 11
 WIFI_RIGHT = 150
@@ -23,15 +23,16 @@ BATTERY_W = 26
 BATTERY_Y = 14
 BATTERY_H = 12
 
-# From ui.cpp: baseline y for each row, and the highlight box inset.
-ROW_Y = [126, 150, 174]
-BOX_UP = 13      # box top is baseline - 13
-BOX_DOWN = 9     # box height 22, so bottom is baseline - 13 + 21
-TEXT_ASCENT = 9  # FreeSans9pt7b ink above the baseline
-STATUS_Y = 196
-HEADER_RULE = 102
-TITLE_BASELINE = 92
-TITLE_ASCENT = 14
+# From ui.cpp Home: const int rowY[3] = {124, 154, 184}; rowH = 26;
+# fillRoundRect(..., y - 16, ..., rowH, ...)
+ROW_Y = [124, 154, 184]
+BOX_UP = 16
+BOX_DOWN = 10  # rowH 26 → bottom = baseline - 16 + 26
+TEXT_ASCENT = 9  # FreeSansBold9pt7b ink above the baseline
+STATUS_Y = 196   # unused on Home (no footer); kept for script compatibility
+HEADER_RULE = 96
+TITLE_BASELINE = 86
+TITLE_ASCENT = 18
 
 
 def check_header():

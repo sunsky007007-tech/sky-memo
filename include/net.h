@@ -110,7 +110,7 @@ void netScan();
 void netResetCredentials();
 
 // True when a web client is waiting to be served. A panel refresh blocks the main
-// loop for ~1.84 s and handleClient() cannot run during it, so pending requests are
+// loop during a panel refresh and handleClient() cannot run then, so pending requests are
 // served first.
 bool netClientWaiting();
 void netServePending();

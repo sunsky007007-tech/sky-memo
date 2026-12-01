@@ -10,5 +10,5 @@ secrets.ini
 **/secrets.h
 inkmemo/
 
-# Local debug notes may contain Wi-Fi passwords / router details.
-NOTES-wifi-mac-block.md
+# Local debug notes (may contain Wi-Fi passwords / router details).
+NOTES*.md

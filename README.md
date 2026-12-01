@@ -53,26 +53,26 @@ WAV on the card, then plays locally so Wi-Fi jitter does not interrupt speech.
 | `.json` | raw LLM completion, verbatim |
 | `.asr.json` | raw ASR response, kept for debugging |
 | `.meta.json` | parsed fields, this is what the UI reads |
-| `.done` | checkbox state for the note's actions, decimal bitmask |
+| `.done` | Open/Done keys per occurrence (`YYYY-MM-DD` or with clock), one per line |
 
-`meta.json` is written by the device after the LLM answers. Schedule rows live
-in `actions:[{due,action},...]` (aligned `dues[]` / `actions[]` in RAM). Optional
-`rrule` / repeat objects drive recurring calendar hits without exploding every
-occurrence into the file.
+`meta.json` is written by the device after the LLM answers. The filing schema’s
+schedule authority is **`tasks[]`** (`dtstart`, `rrule_set`, `time_meta`, …).
+The device expands those into RAM `due` / `dues[]` / `actions[]` for Today, Ask,
+and the web UI. Legacy `actions:[{due,action}]` on old cards is still readable.
 
 ```json
-{"title":"观看灯光秀","kind":"note","due":null,"someday":false,
- "summary":"记录即将前往观看灯光秀的活动。","topics":"娱乐, 活动",
- "actions":[{"due":null,"action":""}],"facts":"","created":"2026-11-14T18:52"}
+{"title":"观看灯光秀","kind":"note","someday":false,
+ "summary":"记录即将前往观看灯光秀的活动。","topics":["娱乐","活动"],
+ "facts":[],"created":"2026-11-14T18:52","tasks":[]}
 ```
 
 - `kind` is `calendar` when a day or time was named, `todo` when there is
   something to do but no time, `note` otherwise.
-- `due` / action dues are `YYYY-MM-DD` for a day, or `YYYY-MM-DDTHH:MM` when a
-  clock time was actually spoken. The model is instructed not to invent one.
+- Task `dtstart` is `YYYY-MM-DD` or `YYYY-MM-DDTHH:mm:ss` when a clock was
+  spoken. The model must not invent clock times.
 - `created` is when the recording was made, not when it was uploaded, so an
   offline note keeps its real timestamp.
-- `topics` is comma-separated; `facts` is newline-separated.
+- `topics` / `facts` are JSON arrays in meta; UI buffers may join them.
 
 ## Offline queue
 
@@ -138,7 +138,7 @@ overrides them:
 
 - `SKY_API_KEY` — Bailian / DashScope key (`sk-...`)
 - `SKY_API_BASE` — OpenAI-compatible base URL, or a workspace-scoped host
-- `SKY_ASR_URL` — reserved native ASR URL (current build uses compatible-mode ASR)
+- `SKY_ASR_URL` — multimodal host used by TTS (ASR itself uses `SKY_API_BASE` + `/chat/completions`)
 - `kNoteLang` — `"zh"`, `"en"`, or `""` to auto-detect
 - `kMaxNoteSeconds` — recording cap, 120 s
 - `kAsrChunkSeconds` — sync ASR slice length, 30 s (longer notes are chunked)
@@ -235,8 +235,10 @@ etc.) keep their own licenses; required notices are collected in
 [`NOTICE`](NOTICE). Keep API keys out of git (`include/secrets.h` is ignored;
 use `include/secrets.h.example`).
 
-Chinese docs: [`docs/软件说明书.md`](docs/软件说明书.md) (system · usage · keys · UI),
+Chinese docs: [`docs/软件说明书.md`](docs/软件说明书.md) (system · usage · keys · UI · LLM),
 [`docs/设计文档.md`](docs/设计文档.md),
 [`docs/使用说明书.md`](docs/使用说明书.md),
+[`docs/归档测试用例.md`](docs/归档测试用例.md),
 [`docs/测试用例设计.md`](docs/测试用例设计.md),
 [`docs/回归测试用例.md`](docs/回归测试用例.md).
+UI mockups under `design/` were removed; see [`design/README.md`](design/README.md).

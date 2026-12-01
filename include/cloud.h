@@ -39,8 +39,8 @@ const char *cloudLastTranscript();
 const char *cloudLastTitle();
 const char *cloudLastKind();
 const char *cloudLastDue();
-// Newline-separated ISO dues aligned with cloudLastActions() (from
-// actions[{due,action},...]). Empty lines mean due:null on that row.
+// Newline-separated ISO dues aligned with cloudLastActions(), expanded from
+// meta tasks[] via projectTasksBody(). Empty lines mean due:null on that row.
 const char *cloudLastDues();
 const char *cloudLastSummary();
 const char *cloudLastTopics();
@@ -51,8 +51,7 @@ const char *cloudLastFacts();
 // so meta.json carries it; the LLM also uses this day to resolve 今天/明天/本周/下周.
 void cloudSetCreatedAt(const char *iso);
 
-// No-op log helper: multi-day schedules stay on one note as
-// actions[{due,action},...] (dues[] derived). Kept for existing call sites.
+// No-op log helper kept for existing call sites (schedules live on tasks[]).
 int cloudExpandExtraDues(Kind kind, const char *title);
 
 // The value set above, so callers can store it without keeping their own copy.
@@ -64,8 +63,8 @@ bool cloudLastSomeday();
 // the problem instead of letting the API return a confusing 401.
 bool keyConfigured();
 
-// Extracts the transcript from a DashScope-native ASR reply. Exposed so a
-// stored response can be re-parsed on the device when something goes wrong.
+// Extracts the transcript from an ASR reply body. Exposed so a stored
+// response can be re-parsed on the device when something goes wrong.
 bool cloudParseAsr(const String &body, String &out);
 
 // Same as cloudProcessNote, but runs the work on a dedicated task with a
@@ -129,16 +128,13 @@ int cloudSpeakText(const char *text, const char *outPath, CloudStageFn stage);
 // Same, on its own task, pumping the web server while it waits.
 int cloudSpeakTextOnTask(const char *text, const char *outPath, CloudStageFn stage);
 
-// Synthesises and plays in one pass, without ever writing the audio to the card.
+// Synthesises each chunk to SD (`ask_tts0/1.wav`) then plays locally.
 //
-// This is the low-latency path: the download starts feeding the speaker as soon as
-// the header is parsed, instead of after the whole file has landed. The measured
-// numbers that make it worthwhile: a 13 s answer is 633 KB, the OSS transfer runs at
-// about 94 KB/s, and 24 kHz mono only consumes 48 KB/s -- so the network is twice as
-// fast as playback and nothing is gained by waiting for it to finish.
+// Mid-play OSS streaming fought Wi-Fi jitter; full-file cache is steady. Part 1
+// may download while the panel refreshes; I2S waits for AllowPlay().
 //
 // Returns 0 when the answer was spoken, otherwise an HTTP status or a negative
-// transport error. A card write failure cannot happen here: the card is not used.
+// transport error.
 int cloudSpeakTextStreaming(const char *text);
 
 // Starts cloudSpeakTextStreaming() on its own task and returns immediately.

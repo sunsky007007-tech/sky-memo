@@ -29,12 +29,12 @@ struct MemoItem {
     char title[kTitleLen];
     char created[18];  // "2026-11-14T01:23", when the recording was made
     char due[20];    // earliest ISO due; empty when none
-    // Derived from meta actions[{due,action}]: newline-separated ISO dues,
-    // aligned 1:1 with actions[]. Also accepts legacy top-level dues[].
+    // Expanded from meta tasks[] (projectTasksBody): newline-separated ISO dues,
+    // aligned 1:1 with actions[]. Also accepts legacy actions[{due,action}] / dues[].
     char dues[kDuesLen];
     char summary[kSummaryLen];  // one sentence from the LLM
     char topics[kTopicsLen];    // comma-separated tags
-    // Newline-separated labels from actions[].action (aligned with dues[]).
+    // Newline-separated task titles / labels (aligned with dues[]).
     char actions[kActionsLen];
     char facts[kFactsLen];      // newline-separated, reference only
     uint16_t doneMask;  // unused for ticks (legacy); Open/Done is due-keyed in .done
@@ -100,8 +100,8 @@ struct RepeatRule {
     int month;     // legacy single month for yearly; else 0
 };
 
-// meta.json primary schedule is actions:[{due,action},...], loaded into the
-// aligned dues[] + actions[] buffers. Helpers for Today / Tasks / Ask / web.
+// meta.json primary schedule is tasks[]; expanded into aligned dues[] +
+// actions[] buffers. Helpers for Today / Tasks / Ask / web.
 int memoNlFieldCount(const char *s);
 bool memoNthNlField(const char *s, int idx, char *out, size_t n);
 bool memoOccurrencesPaired(const MemoItem *m);
