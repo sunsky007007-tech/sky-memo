@@ -1012,6 +1012,9 @@ static void appendCard(String &html, const MemoItem *m, Kind kind, bool recurrin
     html += "<a class=\"btn danger sm\" href=\"/forget?f=";
     html += String(m->file) + "&k=" + kindKey(kind) +
             "&v=memories\" data-forget>删除</a>";
+    html += "<a class=\"btn ghost sm\" href=\"/download?f=";
+    html += String(m->file) + ".meta.json\" data-dl=\"";
+    html += String(m->file) + ".meta.json\">下载json</a>";
     html += F("</div></article>");
 }
 
