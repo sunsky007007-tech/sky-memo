@@ -2483,6 +2483,143 @@ static void handleRoot() {
     }
 }
 
+// ---------------------------------------------------------------- SD backup over Wi-Fi
+//
+// Card stays in the ESP32: the Mac pulls /fieldnote via token-gated endpoints,
+// then encrypts into a private GitHub repo (see docs/SD卡备份.md). No path
+// traversal; only files under /fieldnote, one directory level deep.
+
+static bool backupRelOk(const char *rel) {
+    if (!rel || !rel[0] || rel[0] == '/' || strstr(rel, "..")) return false;
+    for (const char *p = rel; *p; ++p) {
+        char c = *p;
+        if ((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') ||
+            c == '/' || c == '.' || c == '-' || c == '_')
+            continue;
+        return false;
+    }
+    return true;
+}
+
+// Lists files under absDir. relPrefix is "" for /fieldnote root, or "calendar".
+// Recurses only one level (box folders), matching the on-card layout.
+static void backupListDir(String &out, const char *absDir, const char *relPrefix,
+                          bool allowSubdirs) {
+    File dir = SD_MMC.open(absDir);
+    if (!dir || !dir.isDirectory()) {
+        if (dir) dir.close();
+        return;
+    }
+    File entry = dir.openNextFile();
+    while (entry) {
+        const char *nm = entry.name();
+        const char *base = nm;
+        const char *slash = strrchr(nm, '/');
+        if (slash && slash[1]) base = slash + 1;
+        if (!strcmp(base, ".") || !strcmp(base, "..")) {
+            entry.close();
+            entry = dir.openNextFile();
+            continue;
+        }
+        if (entry.isDirectory()) {
+            if (allowSubdirs && backupRelOk(base)) {
+                char childAbs[96];
+                char childRel[64];
+                snprintf(childAbs, sizeof(childAbs), "%s/%s", absDir, base);
+                if (relPrefix && relPrefix[0])
+                    snprintf(childRel, sizeof(childRel), "%s/%s", relPrefix, base);
+                else
+                    snprintf(childRel, sizeof(childRel), "%s", base);
+                entry.close();
+                backupListDir(out, childAbs, childRel, false);
+                entry = dir.openNextFile();
+                continue;
+            }
+            entry.close();
+            entry = dir.openNextFile();
+            continue;
+        }
+        if (relPrefix && relPrefix[0]) {
+            out += relPrefix;
+            out += '/';
+        }
+        out += base;
+        out += '\n';
+        entry.close();
+        entry = dir.openNextFile();
+        delay(0);
+    }
+    dir.close();
+}
+
+static void handleBackupManifest() {
+    if (!tokenOk()) {
+        denyAccess();
+        return;
+    }
+    portalTouch();
+    String body;
+    body.reserve(4096);
+    backupListDir(body, "/fieldnote", "", true);
+    server.sendHeader("Cache-Control", "no-store");
+    server.send(200, "text/plain; charset=utf-8", body);
+    Serial.printf("[web] backup manifest %u bytes\n", (unsigned)body.length());
+}
+
+static void handleBackupFile() {
+    if (!tokenOk()) {
+        denyAccess();
+        return;
+    }
+    portalTouch();
+    String rel = server.arg("p");
+    if (!backupRelOk(rel.c_str())) {
+        server.send(400, "text/plain", "bad path");
+        return;
+    }
+    char path[96];
+    snprintf(path, sizeof(path), "/fieldnote/%s", rel.c_str());
+    File f = SD_MMC.open(path, FILE_READ);
+    if (!f || f.isDirectory()) {
+        if (f) f.close();
+        server.send(404, "text/plain", "not found");
+        return;
+    }
+    const char *base = rel.c_str();
+    const char *slash = strrchr(base, '/');
+    if (slash && slash[1]) base = slash + 1;
+    const char *type = "application/octet-stream";
+    if (rel.endsWith(".wav")) type = "audio/wav";
+    else if (rel.endsWith(".txt")) type = "text/plain; charset=utf-8";
+    else if (rel.endsWith(".json") || rel.endsWith(".meta.json"))
+        type = "application/json; charset=utf-8";
+
+    size_t fileSize = f.size();
+    server.sendHeader("Content-Disposition",
+                      String("attachment; filename=\"") + base + "\"");
+    server.sendHeader("Cache-Control", "no-store");
+    server.setContentLength(fileSize);
+    server.send(200, type, "");
+    WiFiClient client = server.client();
+    uint8_t buf[1024];
+    size_t left = fileSize;
+    while (left && client.connected()) {
+        size_t chunk = left > sizeof(buf) ? sizeof(buf) : left;
+        int n = f.read(buf, chunk);
+        if (n <= 0) break;
+        size_t off = 0;
+        while (off < (size_t)n && client.connected()) {
+            size_t w = client.write(buf + off, (size_t)n - off);
+            if (!w) break;
+            off += w;
+        }
+        if (off < (size_t)n) break;
+        left -= (size_t)n;
+        delay(0);
+    }
+    f.close();
+}
+
 // Streams a card file. Serves both the audio player and the download links.
 //
 // HTML5 <audio> (especially Safari / Chrome on phones) sends Range and expects
@@ -2851,6 +2988,8 @@ static void startServer() {
     // the response is inline or an attachment.
     server.on("/audio", HTTP_GET, handleFile);
     server.on("/download", HTTP_GET, handleFile);
+    server.on("/backup/manifest", HTTP_GET, handleBackupManifest);
+    server.on("/backup/file", HTTP_GET, handleBackupFile);
     server.on("/forget", HTTP_GET, handleForget);
     server.on("/tmp/stage", HTTP_GET, handleTmpStage);
     server.on("/tmp/forget", HTTP_GET, handleTmpForget);
