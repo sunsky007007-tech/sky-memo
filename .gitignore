@@ -12,3 +12,9 @@ inkmemo/
 
 # Local debug notes (may contain Wi-Fi passwords / router details).
 NOTES*.md
+
+# Personal SD fieldnote backups (encrypted or not) — never the public sky-memo repo.
+# Push only via tools/sd_backup_push.sh into a PRIVATE GitHub repo.
+sd-backups/
+*.tar.gz.enc
+fieldnote/
