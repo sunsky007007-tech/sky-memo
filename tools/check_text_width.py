@@ -95,7 +95,7 @@ def main():
         ("menu", "hint1", None, "BOOT next  PWR open", 12, False),
         ("menu", "hint2", None, "hold BOOT back", 12, False),
 
-        ("settings", "version", None, "SKY 0.4.0", 12, False),
+        ("settings", "version", None, "SKY 0.1.0", 12, False),
         ("settings", "ASR line", None, "ASR qwen3-asr-flash", 12, False),
         ("settings", "LLM line", None, "LLM qwen3.7-plus", 12, False),
         ("settings", "hint1", None, "PWR setup portal", 12, False),

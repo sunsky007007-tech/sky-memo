@@ -41,5 +41,5 @@ static const int EPD_W = 200;
 static const int EPD_H = 200;
 static const int EPD_BYTES = EPD_W * EPD_H / 8;
 
-static const char *kVersion = "0.4.0";
+static const char *kVersion = "0.1.0";
 static const char *kDeviceName = "SKY";
