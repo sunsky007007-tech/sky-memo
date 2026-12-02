@@ -1562,8 +1562,7 @@ static void captureFromHold() {
     epdShow(canvas.getBuffer());
 
     addMemo(filedBase, listTitle[0] ? listTitle : filedBase, target, cloudLastDue(),
-            cloudLastSomeday(), cloudLastSummary(), cloudLastTopics(), cloudLastActions(),
-            cloudLastFacts(), cloudCreatedAt(), cloudLastDues());
+            cloudLastSomeday(), cloudCreatedAt());
     cloudExpandExtraDues(target, listTitle);
     scanAudioFiles();
     page = Page::Home;

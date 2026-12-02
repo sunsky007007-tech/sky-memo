@@ -45,24 +45,10 @@ static volatile int gAsrChunks = 0;
 static String lastTitle;
 static String lastKind;
 static String lastDue;
-// Aligned with lastActions (from LLM actions[{due,action},...]).
-static String lastDues;
 static String lastSummary;
 static String lastTopics;
-static String lastActions;
 static String lastFacts;
 static bool lastSomeday = false;
-// Optional recurrence written into meta.repeat (expanded on read).
-static String lastRepeatFreq;
-static String lastRepeatFrom;
-static String lastRepeatUntil;
-static String lastRepeatTimes;      // newline-joined HH:MM
-static String lastRepeatByDay;      // comma-joined MO..SU
-static String lastRepeatMonthdays;  // comma-joined 1..31
-static String lastRepeatDates;      // comma-joined MM-DD
-static String lastRepeatAction;
-static int lastRepeatMonthday = 0;
-static int lastRepeatMonth = 0;
 // Raw tasks array from the filing JSON, including the surrounding brackets.
 static String lastTasks;
 
@@ -74,10 +60,8 @@ const char *cloudLastTranscript() { return transcriptBuf; }
 const char *cloudLastTitle() { return lastTitle.c_str(); }
 const char *cloudLastKind() { return lastKind.c_str(); }
 const char *cloudLastDue() { return lastDue.c_str(); }
-const char *cloudLastDues() { return lastDues.c_str(); }
 const char *cloudLastSummary() { return lastSummary.c_str(); }
 const char *cloudLastTopics() { return lastTopics.c_str(); }
-const char *cloudLastActions() { return lastActions.c_str(); }
 const char *cloudLastFacts() { return lastFacts.c_str(); }
 bool cloudLastSomeday() { return lastSomeday; }
 
@@ -810,209 +794,6 @@ static bool jsonArrayJoined(const String &obj, const char *key, String &out,
     return true;
 }
 
-// Parses actions:[{due,action},...] into newline-joined lastDues / lastActions
-// (aligned 1:1). Returns false if the array is missing or not object-shaped.
-static bool jsonActionObjects(const String &obj, String &actionsOut, String &duesOut) {
-    actionsOut = "";
-    duesOut = "";
-    int at = obj.indexOf("\"actions\"");
-    if (at < 0) return false;
-    at = obj.indexOf('[', at);
-    if (at < 0) return false;
-    at++;
-    while (at < (int)obj.length() &&
-           (obj[at] == ' ' || obj[at] == '\n' || obj[at] == '\r' || obj[at] == '\t'))
-        at++;
-    if (at >= (int)obj.length() || obj[at] != '{') return false;
-
-    bool first = true;
-    int depth = 0;
-    int objStart = -1;
-    for (int i = at; i < (int)obj.length(); i++) {
-        char c = obj[i];
-        if (c == '{') {
-            if (depth == 0) objStart = i;
-            depth++;
-        } else if (c == '}') {
-            depth--;
-            if (depth == 0 && objStart >= 0) {
-                String one = obj.substring(objStart, i + 1);
-                String due, act;
-                if (!jsonField(one, "action", act)) act = "";
-                if (!jsonField(one, "due", due)) due = "";
-                act.trim();
-                due.trim();
-                if (act.length()) {
-                    if (!first) {
-                        actionsOut += '\n';
-                        duesOut += '\n';
-                    }
-                    actionsOut += act;
-                    duesOut += due;  // may be empty when due was null
-                    first = false;
-                }
-                objStart = -1;
-            }
-        } else if (c == ']' && depth == 0) {
-            break;
-        }
-    }
-    return actionsOut.length() > 0;
-}
-
-static void clearLastRepeat() {
-    lastRepeatFreq = "";
-    lastRepeatFrom = "";
-    lastRepeatUntil = "";
-    lastRepeatTimes = "";
-    lastRepeatByDay = "";
-    lastRepeatMonthdays = "";
-    lastRepeatDates = "";
-    lastRepeatAction = "";
-    lastRepeatMonthday = 0;
-    lastRepeatMonth = 0;
-}
-
-// Parse "monthdays": [1, 15] (whitespace-tolerant) → "1,15"
-static bool jsonIntArrayJoined(const String &obj, const char *key, String &out) {
-    out = "";
-    String needle = "\"";
-    needle += key;
-    needle += "\"";
-    int at = obj.indexOf(needle);
-    if (at < 0) return false;
-    at = obj.indexOf('[', at);
-    if (at < 0) return false;
-    at++;
-    bool any = false;
-    while (at < (int)obj.length()) {
-        char c = obj[at];
-        if (c == ']') break;
-        if (c >= '0' && c <= '9') {
-            int v = atoi(obj.c_str() + at);
-            if (v >= 1 && v <= 31) {
-                if (any) out += ",";
-                out += String(v);
-                any = true;
-            }
-            while (at < (int)obj.length() && obj[at] >= '0' && obj[at] <= '9') at++;
-            continue;
-        }
-        at++;
-    }
-    return any;
-}
-
-static bool repeatByDayHasCodes(const String &codes) {
-    auto has = [&](const char *code) -> bool {
-        int at = 0;
-        while (at < (int)codes.length()) {
-            while (at < (int)codes.length() &&
-                   (codes[at] == ',' || codes[at] == ' ' || codes[at] == '\n'))
-                at++;
-            if (at + 1 >= (int)codes.length()) break;
-            if (codes[at] == code[0] && codes[at + 1] == code[1]) return true;
-            while (at < (int)codes.length() && codes[at] != ',' && codes[at] != ' ' &&
-                   codes[at] != '\n')
-                at++;
-        }
-        return false;
-    };
-    return has("MO") || has("TU") || has("WE") || has("TH") || has("FR") || has("SA") ||
-           has("SU");
-}
-
-// Optional "repeat":{freq,times,from,until,action[,byDay][,monthday][,month]}.
-static void parseRepeatObject(const String &contentJson) {
-    clearLastRepeat();
-    int at = contentJson.indexOf("\"repeat\"");
-    if (at < 0) return;
-    at = contentJson.indexOf('{', at);
-    if (at < 0) return;
-    int depth = 0, end = -1;
-    for (int i = at; i < (int)contentJson.length(); i++) {
-        if (contentJson[i] == '{') depth++;
-        else if (contentJson[i] == '}') {
-            depth--;
-            if (depth == 0) {
-                end = i;
-                break;
-            }
-        }
-    }
-    if (end < 0) return;
-    String obj = contentJson.substring(at, end + 1);
-    if (!jsonField(obj, "freq", lastRepeatFreq)) lastRepeatFreq = "";
-    if (!jsonField(obj, "from", lastRepeatFrom)) lastRepeatFrom = "";
-    if (!jsonField(obj, "until", lastRepeatUntil)) lastRepeatUntil = "";
-    if (!jsonField(obj, "action", lastRepeatAction)) lastRepeatAction = "";
-    if (!jsonArrayJoined(obj, "times", lastRepeatTimes, "\n")) lastRepeatTimes = "";
-    if (!jsonArrayJoined(obj, "byDay", lastRepeatByDay, ",")) lastRepeatByDay = "";
-    if (!jsonIntArrayJoined(obj, "monthdays", lastRepeatMonthdays)) lastRepeatMonthdays = "";
-    if (!jsonArrayJoined(obj, "dates", lastRepeatDates, ",")) lastRepeatDates = "";
-    lastRepeatMonthday = 0;
-    lastRepeatMonth = 0;
-    auto parseIntField = [&](const char *key, int lo, int hi) -> int {
-        char pat[24];
-        snprintf(pat, sizeof(pat), "\"%s\"", key);
-        int kAt = obj.indexOf(pat);
-        if (kAt < 0) return 0;
-        kAt = obj.indexOf(':', kAt);
-        if (kAt < 0) return 0;
-        kAt++;
-        while (kAt < (int)obj.length() &&
-               (obj[kAt] == ' ' || obj[kAt] == '"' || obj[kAt] == '\t')) kAt++;
-        int v = atoi(obj.c_str() + kAt);
-        return (v >= lo && v <= hi) ? v : 0;
-    };
-    lastRepeatMonthday = parseIntField("monthday", 1, 31);
-    lastRepeatMonth = parseIntField("month", 1, 12);
-    // Legacy single → seed multi fields.
-    if (!lastRepeatMonthdays.length() && lastRepeatMonthday >= 1)
-        lastRepeatMonthdays = String(lastRepeatMonthday);
-    if (!lastRepeatDates.length() && lastRepeatMonth >= 1 && lastRepeatMonthday >= 1) {
-        char buf[8];
-        snprintf(buf, sizeof(buf), "%02d-%02d", lastRepeatMonth, lastRepeatMonthday);
-        lastRepeatDates = buf;
-    }
-    // Prefer first monthdays entry as legacy monthday for due anchor.
-    if (lastRepeatMonthdays.length() && lastRepeatMonthday < 1) {
-        lastRepeatMonthday = lastRepeatMonthdays.toInt();
-        if (lastRepeatMonthday < 1 || lastRepeatMonthday > 31) lastRepeatMonthday = 0;
-    }
-    // Prefer first dates entry as legacy month/monthday.
-    if (lastRepeatDates.length() >= 5 &&
-        (lastRepeatMonth < 1 || lastRepeatMonthday < 1)) {
-        int mo = lastRepeatDates.substring(0, 2).toInt();
-        int dy = lastRepeatDates.substring(3, 5).toInt();
-        if (mo >= 1 && mo <= 12 && dy >= 1 && dy <= 31) {
-            lastRepeatMonth = mo;
-            lastRepeatMonthday = dy;
-        }
-    }
-    lastRepeatFreq.trim();
-    lastRepeatFrom.trim();
-    lastRepeatUntil.trim();
-    lastRepeatAction.trim();
-    lastRepeatTimes.trim();
-    lastRepeatByDay.trim();
-    lastRepeatMonthdays.trim();
-    lastRepeatDates.trim();
-    bool ok = lastRepeatFrom.length() && lastRepeatUntil.length();
-    if (lastRepeatFreq == "daily") ok = ok && lastRepeatTimes.length();
-    else if (lastRepeatFreq == "weekly")
-        ok = ok && lastRepeatTimes.length() && repeatByDayHasCodes(lastRepeatByDay);
-    else if (lastRepeatFreq == "monthly")
-        ok = ok && lastRepeatMonthdays.length();
-    else if (lastRepeatFreq == "yearly")
-        ok = ok && lastRepeatDates.length() >= 5;
-    else
-        ok = false;
-    if (!ok) clearLastRepeat();
-}
-
-// Fills the shared note record the UI reads from. Called after a successful
-// LLM turn so the counters and the list have real values.
 // Writes a joined list back as a JSON string array, matching the schema.
 static void appendJsonStringArray(String &m, const String &joined, char sep) {
     m += "[";
@@ -1094,9 +875,6 @@ static bool extractJsonArray(const String &json, const char *key, String &out) {
 static void parseFiling(const String &contentJson) {
     lastTasks = "";
     lastDue = "";
-    lastDues = "";
-    lastActions = "";
-    clearLastRepeat();
     if (!jsonField(contentJson, "title", lastTitle)) lastTitle = "";
     if (!jsonField(contentJson, "kind", lastKind)) lastKind = "";
     if (!jsonField(contentJson, "summary", lastSummary)) lastSummary = "";
@@ -1110,24 +888,13 @@ static void parseFiling(const String &contentJson) {
     lastSummary.trim();
     lastTopics.trim();
     lastFacts.trim();
-    // Schedule lives only on tasks[]. The strings below are the expanded
-    // occurrences the screen already paints; they are not stored on the card.
+    // Schedule lives only on tasks[]. Earliest due seeds the catalog row.
     String tasksArr;
     if (extractJsonArray(contentJson, "tasks", tasksArr)) {
         lastTasks = tasksArr;
         char dueB[20];
-        static char duesB[kDuesLen];
-        static char actsB[kActionsLen];
         dueB[0] = 0;
-        duesB[0] = 0;
-        actsB[0] = 0;
-        if (projectTasksBody(contentJson, dueB, sizeof(dueB), duesB, sizeof(duesB), actsB,
-                             sizeof(actsB))) {
-            lastDue = dueB;
-            lastDues = duesB;
-            lastActions = actsB;
-            clearLastRepeat();
-        }
+        if (projectTasksBody(contentJson, dueB, sizeof(dueB))) lastDue = dueB;
     }
 }
 
@@ -1591,8 +1358,7 @@ int cloudReprocessToKind(const char *baseName) {
         Serial.printf("[reprocess] %s -> %s/%s\n", baseName, kindFolder(target), filedBase);
     }
     addMemo(filedBase, cloudLastTitle()[0] ? cloudLastTitle() : filedBase, target,
-            cloudLastDue(), cloudLastSomeday(), cloudLastSummary(), cloudLastTopics(),
-            cloudLastActions(), cloudLastFacts(), cloudCreatedAt(), cloudLastDues());
+            cloudLastDue(), cloudLastSomeday(), cloudCreatedAt());
     cloudExpandExtraDues(target, cloudLastTitle());
     return rc;
 }
@@ -1761,7 +1527,6 @@ int cloudProcessNote(const char *wavPath, const char *baseName, CloudStageFn sta
     errBuf[0] = 0;
     transcriptBuf[0] = 0;
     lastSeconds = 0;
-    lastDues = "";
     lastDue = "";
     lastKind = "";
     lastTitle = "";
@@ -2069,7 +1834,7 @@ static int askCatalogScore(const IndexNote *it, const char *q, const AskTokens &
 // Deep score from meta fields (after loadNoteMeta).
 static int askOverlapScore(const MemoItem *m, const char *q, const AskTokens &toks) {
     if (!m || !q || !q[0]) return 0;
-    const char *fields[] = {m->title, m->summary, m->topics, m->actions, m->facts};
+    const char *fields[] = {m->title, m->summary, m->topics, m->taskTitles, m->facts};
     int score = 0;
     for (const char *field : fields) {
         if (!field || !field[0]) continue;
@@ -2174,11 +1939,11 @@ static bool isoHasClock(const char *iso) {
     return iso && strlen(iso) >= 16 && iso[10] == 'T' && iso[13] == ':';
 }
 
-// Task label for one catalog rule: actions[task_idx], else title.
+// Task label for one catalog rule: tasks[].title[task_idx], else note title.
 static void askRuleLabel(const MemoItem *m, const RruleIndex *r, char *out, size_t n) {
     if (!out || n < 2) return;
     out[0] = 0;
-    if (m && r && memoNthNlField(m->actions, (int)r->task_idx, out, n) && out[0]) return;
+    if (m && r && memoTaskTitleAt(m, (int)r->task_idx, out, n) && out[0]) return;
     if (m && m->title[0]) {
         strncpy(out, m->title, n - 1);
         out[n - 1] = 0;
@@ -2229,7 +1994,7 @@ static void noteTimeCues(String &out, const MemoItem *m, bool scopeToday, const 
     bag += "\n";
     bag += m->facts;
     bag += "\n";
-    bag += m->actions;  // task labels only
+    bag += m->taskTitles;  // task labels only
     bool inFields = false;
     for (const char *w : words) {
         if (bag.indexOf(w) >= 0) inFields = true;

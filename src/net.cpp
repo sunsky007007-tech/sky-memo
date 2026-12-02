@@ -333,14 +333,14 @@ static const char *kCalIcon =
     "stroke-width='2.2' stroke-linecap='round'><rect x='3' y='5' width='18' height='16' "
     "rx='2'/><path d='M3 10h18M8 3v4M16 3v4'/></svg>";
 
-// Pick a tickable title for one due/dues occurrence: prefer an actions line that
-// mentions the same clock time, else "HH:MM · title".
+// Tickable title for one occurrence: prefer a task title that mentions the
+// same clock, else "HH:MM · note title".
 static String tickLabelForOccurrence(const MemoItem *m, const char *iso) {
     const char *fallback = (m && m->title[0]) ? m->title : (m ? m->file : "");
     String tim;
     if (iso && strlen(iso) >= 16) tim = String(iso).substring(11, 16);
-    if (tim.length() && m && m->actions[0]) {
-        String a = m->actions;
+    if (tim.length() && m && m->taskTitles[0]) {
+        String a = m->taskTitles;
         int start = 0;
         while (start <= (int)a.length()) {
             int nl = a.indexOf('\n', start);
@@ -348,7 +348,6 @@ static String tickLabelForOccurrence(const MemoItem *m, const char *iso) {
             String one = a.substring(start, nl);
             one.trim();
             if (one.length() && one.indexOf(tim) >= 0) return one;
-            // "7:30" in actions vs "07:30" on dues
             if (one.length() && tim[0] == '0' && one.indexOf(tim.substring(1)) >= 0)
                 return one;
             start = nl + 1;
@@ -695,7 +694,7 @@ static void ruleSeriesMeta(const RruleIndex *r, char *out, size_t n) {
 static void ruleTaskLabel(const MemoItem *m, const RruleIndex *r, char *out, size_t n) {
     if (!out || n < 2) return;
     out[0] = 0;
-    if (m && r && memoNthNlField(m->actions, (int)r->task_idx, out, n) && out[0]) return;
+    if (m && r && memoTaskTitleAt(m, (int)r->task_idx, out, n) && out[0]) return;
     if (m && m->title[0]) {
         strncpy(out, m->title, n - 1);
         out[n - 1] = 0;
@@ -793,11 +792,8 @@ static String fmtMmSs(int sec) {
     return String(buf);
 }
 
-// One card from meta.json fields: title, kind, due/dues, summary, topics,
-// actions, facts (also accepted as remember when reading), created.
-// Memories shows actions as a plain list (no Open/Done); Today/Tasks tick.
-// Recurring Schedule uses catalog rrules (one line per series), not the
-// expanded 16-row dues window.
+// One card from meta.json fields: title, kind, due, summary, topics,
+// taskTitles, facts, created. Recurring Schedule uses catalog rrules.
 static void appendCard(String &html, const MemoItem *m, Kind kind, bool recurring,
                        const IndexNote *cat = nullptr) {
     html += "<article class=card data-kind=\"";
@@ -837,62 +833,21 @@ static void appendCard(String &html, const MemoItem *m, Kind kind, bool recurrin
             html += kCalIcon;
             html += F("<b>Today</b></div>");
         }
-    } else if (m->due[0] || m->dues[0]) {
-        int nDues = 0;
-        const char *first = nullptr;
-        const char *last = nullptr;
-        if (m->dues[0]) {
-            const char *p = m->dues;
-            while (*p) {
-                while (*p == '\n' || *p == '\r') p++;
-                if (!*p) break;
-                if (!first) first = p;
-                last = p;
-                nDues++;
-                const char *nl = strchr(p, '\n');
-                if (!nl) break;
-                p = nl + 1;
-            }
+    } else if (m->due[0]) {
+        int daysOut = 0;
+        const char *rel = relativeDayLabel(m->due, &daysOut);
+        html += "<div class='due";
+        if (daysOut == 0) html += " soon";
+        else if (daysOut < 0) html += " overdue";
+        html += "'>";
+        html += kCalIcon;
+        if (rel[0]) {
+            html += "<b>";
+            html += rel;
+            html += F("</b><span class=sep>&middot;</span>");
         }
-        if (nDues >= 2 && first && last) {
-            char today[16] = "";
-            clockDateIso(today, sizeof(today));
-            bool activeToday = today[0] && memoActiveOnDate(m, today);
-            html += "<div class='due";
-            if (activeToday) html += " soon";
-            html += "'>";
-            html += kCalIcon;
-            if (activeToday) html += F("<b>Today</b><span class=sep>&middot;</span>");
-            html += "<span>";
-            html += String(nDues) + " times &middot; ";
-            html += prettyDateTime(first, true);
-            html += " → ";
-            char lastBuf[20];
-            size_t li = 0;
-            while (last[li] && last[li] != '\n' && last[li] != '\r' && li + 1 < sizeof(lastBuf)) {
-                lastBuf[li] = last[li];
-                li++;
-            }
-            lastBuf[li] = 0;
-            html += prettyDateTime(lastBuf, true);
-            html += "</span></div>";
-        } else {
-            const char *d = m->due[0] ? m->due : (first ? first : "");
-            int daysOut = 0;
-            const char *rel = relativeDayLabel(d, &daysOut);
-            html += "<div class='due";
-            if (daysOut == 0) html += " soon";
-            else if (daysOut < 0) html += " overdue";
-            html += "'>";
-            html += kCalIcon;
-            if (rel[0]) {
-                html += "<b>";
-                html += rel;
-                html += F("</b><span class=sep>&middot;</span>");
-            }
-            html += "<span>" + prettyDateTime(d, true) + "</span>";
-            html += F("</div>");
-        }
+        html += "<span>" + prettyDateTime(m->due, true) + "</span>";
+        html += F("</div>");
     } else if (m->someday) {
         html += F("<div class='due someday'>");
         html += kCalIcon;
@@ -924,82 +879,93 @@ static void appendCard(String &html, const MemoItem *m, Kind kind, bool recurrin
         html += F("</div>");
     }
 
-    // Recurring: one Schedule line per catalog rule (每年 5月1日 · 过劳动节).
-    // Do not walk the 16-row dues expansion — that re-listed every occurrence.
-    if (recurring) {
+    // Schedule (recurring series) and Tasks (one-shots / todos) can both appear
+    // on the same card when a note mixes WEEKLY + a single dated task.
+    int seriesN = 0;
+    if (cat) {
+        for (int ri = 0; ri < cat->nRules; ri++) {
+            const RruleIndex *rr = indexRuleAt(cat, ri);
+            if (rr && rr->freq != 0) seriesN++;
+        }
+    }
+    if (seriesN > 0) {
         html += F("<div class=block><div class=label>Schedule</div><ul class=action-list>");
+        for (int ri = 0; ri < cat->nRules; ri++) {
+            const RruleIndex *rr = indexRuleAt(cat, ri);
+            if (!rr || rr->freq == 0) continue;
+            char meta[96] = "";
+            ruleSeriesMeta(rr, meta, sizeof(meta));
+            char label[160] = "";
+            ruleTaskLabel(m, rr, label, sizeof(label));
+            html += "<li>";
+            if (meta[0]) {
+                html += "<span class=repeat>";
+                html += esc(meta);
+                html += "</span>";
+                if (label[0]) html += "<span class=sep>&middot;</span>";
+            }
+            if (label[0]) html += esc(label);
+            html += "</li>";
+        }
+        html += F("</ul></div>");
+    }
+
+    int shotN = 0;
+    if (cat) {
+        for (int ri = 0; ri < cat->nRules; ri++) {
+            const RruleIndex *rr = indexRuleAt(cat, ri);
+            if (rr && rr->freq == 0) shotN++;
+        }
+    }
+    // Tasks: oneshot catalog rules; or title fallback when there are no rules
+    // at all. Skip when only recurring series exist — those belong in Schedule
+    // (do not re-list the same taskTitles underneath).
+    if (shotN > 0 || (seriesN == 0 && m->taskTitles[0])) {
+        html += F("<div class=block><div class=label>");
+        html += (kind == Kind::Todo) ? F("Todo") : F("Tasks");
+        html += F("</div><ul class=action-list>");
         int emitted = 0;
         if (cat) {
             for (int ri = 0; ri < cat->nRules; ri++) {
                 const RruleIndex *rr = indexRuleAt(cat, ri);
-                if (!rr || rr->freq == 0) continue;
-                char meta[96] = "";
-                ruleSeriesMeta(rr, meta, sizeof(meta));
+                if (!rr || rr->freq != 0) continue;
+                char dueOne[24] = "";
+                if (rr->dtstart_ts) {
+                    time_t ts = (time_t)rr->dtstart_ts;
+                    struct tm t;
+                    localtime_r(&ts, &t);
+                    if (rr->hour >= 0 && rr->minute >= 0)
+                        snprintf(dueOne, sizeof(dueOne), "%04d-%02d-%02dT%02d:%02d",
+                                 t.tm_year + 1900, t.tm_mon + 1, t.tm_mday, rr->hour,
+                                 rr->minute);
+                    else
+                        snprintf(dueOne, sizeof(dueOne), "%04d-%02d-%02d", t.tm_year + 1900,
+                                 t.tm_mon + 1, t.tm_mday);
+                }
                 char label[160] = "";
                 ruleTaskLabel(m, rr, label, sizeof(label));
+                if (!label[0]) continue;
                 html += "<li>";
-                if (meta[0]) {
-                    html += "<span class=repeat>";
-                    html += esc(meta);
-                    html += "</span>";
-                    if (label[0]) html += "<span class=sep>&middot;</span>";
+                if (dueOne[0] && kind != Kind::Todo) {
+                    String pretty = prettyDateTime(dueOne, true);
+                    html += "<span class=action-due>";
+                    html += esc(pretty.length() ? pretty.c_str() : dueOne);
+                    html += "</span><span class=sep>&middot;</span>";
                 }
-                if (label[0]) html += esc(label);
+                html += esc(label);
                 html += "</li>";
                 emitted++;
             }
         }
-        if (!emitted) {
-            // Fallback: unique action titles (not consecutive-only; 劳动节/国庆
-            // alternated and used to dump ~16 rows).
-            char seen[8][160];
-            int nSeen = 0;
-            int n = memoOccurrenceCount(m);
-            for (int i = 0; i < n && i < 16; i++) {
-                char dueOne[24] = "";
+        if (!emitted && m->taskTitles[0]) {
+            int n = memoTaskTitleCount(m);
+            for (int i = 0; i < n && i < 8; i++) {
                 char actOne[160] = "";
-                memoNthOccurrence(m, i, dueOne, sizeof(dueOne), actOne, sizeof(actOne));
-                if (!actOne[0]) continue;
-                bool dup = false;
-                for (int s = 0; s < nSeen; s++) {
-                    if (!strcmp(seen[s], actOne)) {
-                        dup = true;
-                        break;
-                    }
-                }
-                if (dup) continue;
-                if (nSeen < 8) {
-                    strncpy(seen[nSeen], actOne, sizeof(seen[0]) - 1);
-                    seen[nSeen][sizeof(seen[0]) - 1] = 0;
-                    nSeen++;
-                }
+                if (!memoTaskTitleAt(m, i, actOne, sizeof(actOne)) || !actOne[0]) continue;
                 html += "<li>";
                 html += esc(actOne);
                 html += "</li>";
             }
-        }
-        html += F("</ul></div>");
-    } else if (m->actions[0]) {
-        // Todo notes have no dates: label the list Todo. One-shot calendar
-        // still uses Tasks (dated rows).
-        html += F("<div class=block><div class=label>");
-        html += (kind == Kind::Todo) ? F("Todo") : F("Tasks");
-        html += F("</div><ul class=action-list>");
-        int n = memoOccurrenceCount(m);
-        for (int i = 0; i < n && i < 16; i++) {
-            char dueOne[24] = "";
-            char actOne[160] = "";
-            memoNthOccurrence(m, i, dueOne, sizeof(dueOne), actOne, sizeof(actOne));
-            if (!actOne[0]) continue;
-            html += "<li>";
-            if (dueOne[0] && kind != Kind::Todo) {
-                String pretty = prettyDateTime(dueOne, true);
-                html += "<span class=action-due>";
-                html += esc(pretty.length() ? pretty.c_str() : dueOne);
-                html += "</span><span class=sep>&middot;</span>";
-            }
-            html += esc(actOne);
-            html += "</li>";
         }
         html += F("</ul></div>");
     }
@@ -1530,12 +1496,10 @@ static void handleRoot() {
             if ((i & 3) == 0) delay(0);  // keep the TCP stack alive while scanning
             const IndexNote *cat = memoAt(k, i);
             if (!cat || !cat->file[0]) continue;
-            if (k == Kind::Note) {
-                // Need meta for Remember / summary / topics on note cards.
-                if (!loadNoteMeta(k, cat->file, &note)) memoFromCatalog(&note, cat, k);
-            } else {
-                memoFromCatalog(&note, cat, k);
-            }
+            // Need meta for summary / topics / facts / taskTitles on every card.
+            // Catalog alone has title+due+rules, but Memories Tasks rows need
+            // tasks[].title (and calendar oneshots used to look empty without it).
+            if (!loadNoteMeta(k, cat->file, &note)) memoFromCatalog(&note, cat, k);
             bool isRepeat = false;
             if (k == Kind::Calendar) {
                 for (int ri = 0; ri < cat->nRules; ri++) {

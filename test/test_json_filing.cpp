@@ -1,11 +1,7 @@
-// Host-side check of LLM filing JSON → meta fields (UT-JSON-01/02/03).
-//
-// Mirrors cloud.cpp jsonField / jsonActionObjects / parseFiling enough to catch
-// aligned actions/dues, null dues, missing fields, and UTF-8-safe truncation.
+// Host-side check of LLM filing JSON shape (tasks[] authority, UT-JSON-01/02/03).
 #include <cstdio>
 #include <cstring>
 #include <string>
-#include <vector>
 
 static int failures = 0;
 
@@ -17,7 +13,7 @@ static int failures = 0;
     } while (0)
 
 static const int kTitleLen = 72;
-static const int kActionsLen = 512;
+static const int kTaskTitlesLen = 256;
 
 static bool unescapeAt(const std::string &body, size_t at, std::string &out) {
     out.clear();
@@ -71,89 +67,58 @@ static bool jsonField(const std::string &obj, const char *key, std::string &out)
     return true;
 }
 
-static bool jsonActionObjects(const std::string &obj, std::string &actionsOut,
-                              std::string &duesOut) {
-    actionsOut.clear();
-    duesOut.clear();
-    size_t at = obj.find("\"actions\"");
+static bool extractJsonArray(const std::string &json, const char *key, std::string &out) {
+    std::string needle = std::string("\"") + key + "\"";
+    size_t at = json.find(needle);
     if (at == std::string::npos) return false;
-    at = obj.find('[', at);
+    at = json.find(':', at);
     if (at == std::string::npos) return false;
     at++;
-    while (at < obj.size() &&
-           (obj[at] == ' ' || obj[at] == '\n' || obj[at] == '\r' || obj[at] == '\t'))
+    while (at < json.size() &&
+           (json[at] == ' ' || json[at] == '\n' || json[at] == '\r' || json[at] == '\t'))
         at++;
-    if (at >= obj.size() || obj[at] != '{') return false;
-
-    bool first = true;
+    if (at >= json.size() || json[at] != '[') return false;
+    size_t start = at;
     int depth = 0;
-    int objStart = -1;
-    for (size_t i = at; i < obj.size(); i++) {
-        char c = obj[i];
-        if (c == '{') {
-            if (depth == 0) objStart = (int)i;
-            depth++;
-        } else if (c == '}') {
-            depth--;
-            if (depth == 0 && objStart >= 0) {
-                std::string one = obj.substr((size_t)objStart, i + 1 - (size_t)objStart);
-                std::string due, act;
-                if (!jsonField(one, "action", act)) act = "";
-                if (!jsonField(one, "due", due)) due = "";
-                while (!act.empty() && (act.back() == ' ' || act.back() == '\n')) act.pop_back();
-                while (!due.empty() && (due.back() == ' ' || due.back() == '\n')) due.pop_back();
-                if (!act.empty()) {
-                    if (!first) {
-                        actionsOut += '\n';
-                        duesOut += '\n';
-                    }
-                    actionsOut += act;
-                    duesOut += due;
-                    first = false;
-                }
-                objStart = -1;
+    bool inStr = false;
+    for (size_t i = at; i < json.size(); i++) {
+        char c = json[i];
+        if (inStr) {
+            if (c == '\\' && i + 1 < json.size()) {
+                i++;
+                continue;
             }
-        } else if (c == ']' && depth == 0) {
-            break;
+            if (c == '"') inStr = false;
+            continue;
+        }
+        if (c == '"') {
+            inStr = true;
+            continue;
+        }
+        if (c == '[') depth++;
+        else if (c == ']') {
+            depth--;
+            if (depth == 0) {
+                out = json.substr(start, i + 1 - start);
+                return !out.empty();
+            }
         }
     }
-    return !actionsOut.empty();
+    return false;
 }
 
-struct Filing {
-    std::string title, kind, due, summary, actions, dues;
-};
-
-static Filing parseFiling(const std::string &contentJson) {
-    Filing f;
-    if (!jsonField(contentJson, "title", f.title)) f.title = "";
-    if (!jsonField(contentJson, "kind", f.kind)) f.kind = "";
-    if (!jsonField(contentJson, "due", f.due)) f.due = "";
-    if (!jsonField(contentJson, "summary", f.summary)) f.summary = "";
-    if (!jsonActionObjects(contentJson, f.actions, f.dues)) {
-        f.actions = "";
-        f.dues = "";
+static bool hasExactKey(const std::string &json, const char *key) {
+    std::string needle = std::string("\"") + key + "\"";
+    size_t at = 0;
+    while ((at = json.find(needle, at)) != std::string::npos) {
+        size_t after = at + needle.size();
+        if (after >= json.size() || json[after] == '"' || json[after] == ':' ||
+            json[after] == ' ' || json[after] == '\n' || json[after] == '\r' ||
+            json[after] == '\t')
+            return true;
+        at = after;
     }
-    if (f.due.empty() && !f.dues.empty()) {
-        size_t cut = f.dues.find('\n');
-        f.due = cut == std::string::npos ? f.dues : f.dues.substr(0, cut);
-        size_t pos = cut;
-        while (f.due.empty() && pos != std::string::npos && pos + 1 < f.dues.size()) {
-            size_t next = f.dues.find('\n', pos + 1);
-            f.due = next == std::string::npos ? f.dues.substr(pos + 1)
-                                              : f.dues.substr(pos + 1, next - (pos + 1));
-            pos = next;
-        }
-    }
-    return f;
-}
-
-static int nlCount(const std::string &s) {
-    if (s.empty()) return 0;
-    int n = 1;
-    for (char c : s)
-        if (c == '\n') n++;
-    return n;
+    return false;
 }
 
 static void copyUtf8(char *dst, size_t cap, const char *src) {
@@ -191,65 +156,75 @@ static bool utf8Valid(const char *s) {
 }
 
 int main() {
-    printf("-- UT-JSON-01 actions[{due,action}] alignment --\n");
+    printf("-- UT-JSON-01 tasks[] authority --\n");
     {
         const char *js =
-            "{\"title\":\"买螺丝\",\"kind\":\"calendar\","
-            "\"due\":\"2026-11-18T15:00\","
-            "\"actions\":["
-            "{\"due\":\"2026-11-18T15:00\",\"action\":\"开会\"},"
-            "{\"due\":\"2026-11-19\",\"action\":\"买牛奶\"}"
+            "{\"title\":\"买螺丝\",\"kind\":\"calendar\",\"someday\":false,"
+            "\"summary\":\"开会并买牛奶\",\"topics\":[\"会\"],\"facts\":[],"
+            "\"tasks\":["
+            "{\"title\":\"开会\",\"dtstart\":\"2026-11-18T15:00:00\","
+            "\"timezone\":\"Asia/Shanghai\",\"rrule_set\":[],"
+            "\"time_meta\":{\"is_all_day\":false,\"fuzzy_period\":null,"
+            "\"duration_minutes\":null},"
+            "\"exceptions\":{\"holiday_policy\":\"NONE\",\"lunar_rule\":null},"
+            "\"repeat_from\":null,\"human_readable_summary\":\"开会\"},"
+            "{\"title\":\"买牛奶\",\"dtstart\":\"2026-11-19\","
+            "\"timezone\":\"Asia/Shanghai\",\"rrule_set\":[],"
+            "\"time_meta\":{\"is_all_day\":true,\"fuzzy_period\":null,"
+            "\"duration_minutes\":null},"
+            "\"exceptions\":{\"holiday_policy\":\"NONE\",\"lunar_rule\":null},"
+            "\"repeat_from\":null,\"human_readable_summary\":\"买牛奶\"}"
             "]}";
-        Filing f = parseFiling(js);
-        CHECK(f.title == "买螺丝", "title parsed");
-        CHECK(f.kind == "calendar", "kind parsed");
-        CHECK(f.due == "2026-11-18T15:00", "top-level due kept");
-        CHECK(nlCount(f.actions) == 2, "two action rows");
-        CHECK(nlCount(f.dues) == 2, "two due rows");
-        CHECK(f.actions == "开会\n买牛奶", "action labels joined");
-        CHECK(f.dues == "2026-11-18T15:00\n2026-11-19", "dues aligned 1:1");
+        std::string title, kind, tasks;
+        CHECK(jsonField(js, "title", title) && title == "买螺丝", "title parsed");
+        CHECK(jsonField(js, "kind", kind) && kind == "calendar", "kind parsed");
+        CHECK(extractJsonArray(js, "tasks", tasks) && tasks.front() == '[', "tasks array");
+        CHECK(tasks.find("\"dtstart\":\"2026-11-18T15:00:00\"") != std::string::npos,
+              "first dtstart kept");
+        CHECK(tasks.find("买牛奶") != std::string::npos, "second task title");
+        CHECK(!hasExactKey(js, "due") && !hasExactKey(js, "dues") &&
+                  !hasExactKey(js, "actions") && !hasExactKey(js, "repeat"),
+              "no legacy schedule keys");
     }
 
     printf("\n-- UT-JSON-02 null / missing fields --\n");
     {
         const char *js =
-            "{\"title\":\"随便记一下\",\"kind\":\"note\",\"due\":null,"
-            "\"actions\":[{\"due\":null,\"action\":\"回头再看\"}]}";
-        Filing f = parseFiling(js);
-        CHECK(f.due.empty(), "due:null -> empty");
-        CHECK(f.kind == "note", "kind present");
-        CHECK(f.actions == "回头再看", "action kept when due null");
-        CHECK(f.dues.empty() || f.dues == "", "null due row stays empty string");
-        CHECK(nlCount(f.actions) == nlCount(f.dues) || f.dues.empty(),
-              "single null-due action still one row");
+            "{\"title\":\"随便记一下\",\"kind\":\"note\",\"someday\":false,"
+            "\"summary\":\"备忘\",\"topics\":[\"备忘\"],\"facts\":[\"回头再看\"],"
+            "\"tasks\":[]}";
+        std::string kind, tasks, dt;
+        CHECK(jsonField(js, "kind", kind) && kind == "note", "kind present");
+        CHECK(extractJsonArray(js, "tasks", tasks) && tasks == "[]", "note tasks empty");
+        CHECK(!jsonField(js, "due", dt), "no top-level due field");
     }
     {
         const char *js = "{\"title\":\"只有标题\"}";
-        Filing f = parseFiling(js);
-        CHECK(f.title == "只有标题", "title alone ok");
-        CHECK(f.kind.empty(), "missing kind -> empty (caller maps to note)");
-        CHECK(f.due.empty(), "missing due -> empty");
-        CHECK(f.actions.empty(), "missing actions -> empty");
+        std::string title, kind, tasks;
+        CHECK(jsonField(js, "title", title) && title == "只有标题", "title alone ok");
+        CHECK(!jsonField(js, "kind", kind), "missing kind");
+        CHECK(!extractJsonArray(js, "tasks", tasks), "missing tasks");
     }
     {
-        // due null on first row, real due on second: earliest non-empty becomes top due
         const char *js =
-            "{\"title\":\"混合\",\"kind\":\"todo\",\"due\":null,"
-            "\"actions\":["
-            "{\"due\":null,\"action\":\"先想想\"},"
-            "{\"due\":\"2026-11-20\",\"action\":\"再去做\"}"
-            "]}";
-        Filing f = parseFiling(js);
-        CHECK(f.actions == "先想想\n再去做", "both actions kept");
-        CHECK(nlCount(f.dues) == 2, "dues has two lines (first empty)");
-        CHECK(f.due == "2026-11-20", "top due skips leading empty dues");
+            "{\"title\":\"待办\",\"kind\":\"todo\",\"someday\":false,"
+            "\"summary\":\"无日期\",\"topics\":[\"todo\"],\"facts\":[],"
+            "\"tasks\":[{\"title\":\"先想想\",\"dtstart\":null,"
+            "\"timezone\":\"Asia/Shanghai\",\"rrule_set\":[],"
+            "\"time_meta\":{\"is_all_day\":true,\"fuzzy_period\":null,"
+            "\"duration_minutes\":null},"
+            "\"exceptions\":{\"holiday_policy\":\"NONE\",\"lunar_rule\":null},"
+            "\"repeat_from\":null,\"human_readable_summary\":\"先想想\"}]}";
+        std::string tasks, dtstart;
+        CHECK(extractJsonArray(js, "tasks", tasks), "todo tasks present");
+        CHECK(jsonField(tasks, "dtstart", dtstart) && dtstart.empty(), "dtstart null -> empty");
+        CHECK(tasks.find("\"rrule_set\":[]") != std::string::npos, "empty rrule_set");
     }
 
     printf("\n-- UT-JSON-03 UTF-8 safe truncation --\n");
     {
-        // 中 is 3 bytes; fill past kTitleLen.
         std::string longTitle;
-        for (int i = 0; i < 40; i++) longTitle += "\xE4\xB8\xAD";  // 120 bytes
+        for (int i = 0; i < 40; i++) longTitle += "\xE4\xB8\xAD";
         char buf[kTitleLen];
         copyUtf8(buf, sizeof(buf), longTitle.c_str());
         CHECK(strlen(buf) < kTitleLen, "title truncated under cap");
@@ -258,11 +233,11 @@ int main() {
     }
     {
         std::string longAct;
-        for (int i = 0; i < 200; i++) longAct += "\xE4\xB9\xB0";  // 买
-        char buf[kActionsLen];
+        for (int i = 0; i < 200; i++) longAct += "\xE4\xB9\xB0";
+        char buf[kTaskTitlesLen];
         copyUtf8(buf, sizeof(buf), longAct.c_str());
-        CHECK(strlen(buf) < kActionsLen, "actions truncated under cap");
-        CHECK(utf8Valid(buf), "actions truncation stays valid UTF-8");
+        CHECK(strlen(buf) < kTaskTitlesLen, "taskTitles truncated under cap");
+        CHECK(utf8Valid(buf), "taskTitles truncation stays valid UTF-8");
     }
 
     if (failures) {

@@ -38,14 +38,10 @@ const char *cloudLastTranscript();
 // processed. `due` is an ISO 8601 timestamp or "" when there is no fixed time.
 const char *cloudLastTitle();
 const char *cloudLastKind();
+// Earliest due from tasks[] projection (catalog seed before rule refresh).
 const char *cloudLastDue();
-// Newline-separated ISO dues aligned with cloudLastActions(), expanded from
-// meta tasks[] via projectTasksBody(). Empty lines mean due:null on that row.
-const char *cloudLastDues();
 const char *cloudLastSummary();
 const char *cloudLastTopics();
-// Newline-separated action labels, 1:1 with cloudLastDues() when dated.
-const char *cloudLastActions();
 const char *cloudLastFacts();
 // Records the wall-clock time the note was spoken. Set before the pipeline runs
 // so meta.json carries it; the LLM also uses this day to resolve 今天/明天/本周/下周.

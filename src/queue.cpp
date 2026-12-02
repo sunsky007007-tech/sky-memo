@@ -92,7 +92,7 @@ static int fileReadyPending(const char *base) {
     Serial.printf("[queue] %s -> %s/%s (rename only, skipped ASR/LLM)\n", base,
                   kindFolder(target), filed);
     addMemo(filed, note.title[0] ? note.title : filed, target, note.due, note.someday,
-            note.summary, note.topics, note.actions, note.facts, note.created, note.dues);
+            note.created);
     cloudExpandExtraDues(target, note.title);
     return 1;
 }
@@ -165,8 +165,7 @@ static bool processOne() {
     if (fileNoteAs(base, target, filed, sizeof(filed)) > 0) {
         Serial.printf("[queue] %s -> %s/%s\n", base, kindFolder(target), filed);
         addMemo(filed, cloudLastTitle()[0] ? cloudLastTitle() : filed, target, cloudLastDue(),
-                cloudLastSomeday(), cloudLastSummary(), cloudLastTopics(), cloudLastActions(),
-                cloudLastFacts(), cloudCreatedAt(), cloudLastDues());
+                cloudLastSomeday(), cloudCreatedAt());
         cloudExpandExtraDues(target, cloudLastTitle());
     } else {
         // ASR + LLM already succeeded, but the note is still in pending/. Do not

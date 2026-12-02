@@ -202,17 +202,15 @@ void notePath(char *out, size_t n, Kind kind, const char *base, const char *ext)
 struct Meta {
     Kind kind = Kind::Note;
     char due[20] = "";
-    char dues[kDuesLen] = "";
     bool someday = false;
     char title[kTitleLen] = "";
     char summary[kSummaryLen] = "";
     char topics[kTopicsLen] = "";
-    char actions[kActionsLen] = "";
+    char taskTitles[kTaskTitlesLen] = "";
     char facts[kFactsLen] = "";
     char created[18] = "";
-    // Optional recurrence. daily / weekly / monthly / yearly.
-    // expandRepeatWindow() fills a short rolling window into dues/actions;
-    // Calendar web uses the rule via CAL_REPEATS.
+    // Scratch fields while projecting tasks[].rrule_set → RepeatRule / index.
+    // Not read from meta.json (card authority is tasks[] only).
     bool hasRepeat = false;
     char repeatFreq[12] = "";
     char repeatFrom[11] = "";
@@ -222,19 +220,15 @@ struct Meta {
     char repeatByDay[28] = "";     // comma-joined MO..SU for weekly
     char repeatMonthdays[24] = ""; // comma-joined 1..31 for monthly
     char repeatDates[40] = "";     // comma-joined MM-DD for yearly
-    int repeatMonthday = 0;  // legacy single day (monthly/yearly)
-    int repeatMonth = 0;     // legacy single month for yearly
+    int repeatMonthday = 0;
+    int repeatMonth = 0;
 };
 
-// Meta{} builds a temporary the size of the whole struct. On loopTask that
-// temporary sits under expandRepeatWindow and trips the stack canary.
+// Meta is large; use static/clearMeta on the web/loop path, not stack Meta{}.
 static void clearMeta(Meta &m) {
     memset(&m, 0, sizeof(m));
     m.kind = Kind::Note;
 }
-
-// doneMask is uint16_t → at most 16 tickable rows in the expanded window.
-static const int kMaxRepeatOcc = 16;
 
 static bool parseIsoDate(const char *iso, int &y, int &m, int &d) {
     if (!iso || strlen(iso) < 10) return false;
@@ -283,10 +277,6 @@ static bool shiftIsoDate(const char *iso10, int deltaDays, char *out, size_t n) 
     return true;
 }
 
-static int cmpIsoDate10(const char *a, const char *b) {
-    if (!a || !b) return 0;
-    return strncmp(a, b, 10);
-}
 
 static int daysInMonth(int y, int m) {
     static const int mdays[] = {0, 31, 28, 31, 30, 31, 30, 31, 31, 30, 31, 30, 31};
@@ -338,7 +328,7 @@ static uint8_t byDayMaskFromCodes(const char *codes) {
     return mask;
 }
 
-// monthdays "1,15" and/or legacy monthday → sorted unique days (1..31), max 8.
+// monthdays "1,15" (and optional single monthday) → sorted unique days, max 8.
 static int collectMonthdays(const Meta &m, int days[8]) {
     int n = 0;
     auto push = [&](int d) {
@@ -378,7 +368,7 @@ struct YearDate {
     int day;
 };
 
-// dates "03-12,10-01" and/or legacy month+monthday → sorted unique, max 6.
+// dates "03-12,10-01" (and optional month+monthday) → sorted unique, max 6.
 static int collectYearDates(const Meta &m, YearDate out[6]) {
     int n = 0;
     auto push = [&](int mo, int d) {
@@ -422,456 +412,6 @@ static int collectYearDates(const Meta &m, YearDate out[6]) {
 
 // Collect up to 4 HH:MM from newline-joined repeatTimes. Returns count; 0 means
 // all-day (callers emit a date-only due).
-static int collectRepeatTimes(const Meta &m, char times[4][6]) {
-    int nTimes = 0;
-    const char *p = m.repeatTimes;
-    while (*p && nTimes < 4) {
-        while (*p == '\n' || *p == '\r' || *p == ' ' || *p == ',') p++;
-        if (!*p) break;
-        if (p[0] >= '0' && p[0] <= '9' && p[1] >= '0' && p[1] <= '9' && p[2] == ':' &&
-            p[3] >= '0' && p[3] <= '9' && p[4] >= '0' && p[4] <= '9') {
-            memcpy(times[nTimes], p, 5);
-            times[nTimes][5] = 0;
-            nTimes++;
-            p += 5;
-        } else {
-            while (*p && *p != '\n' && *p != ',' && *p != ' ') p++;
-        }
-    }
-    return nTimes;
-}
-
-static bool appendRepeatOcc(Meta &m, size_t &duo, size_t &ao, int &occ, const char *iso,
-                            const char *action) {
-    if (!iso || !iso[0] || !action || occ >= kMaxRepeatOcc) return false;
-    size_t isoLen = strlen(iso);
-    size_t actLen = strlen(action);
-    if (duo + (duo ? 1 : 0) + isoLen + 1 > sizeof(m.dues)) return false;
-    if (ao + (ao ? 1 : 0) + actLen + 1 > sizeof(m.actions)) return false;
-    if (duo) m.dues[duo++] = '\n';
-    memcpy(m.dues + duo, iso, isoLen);
-    duo += isoLen;
-    m.dues[duo] = 0;
-    if (ao) m.actions[ao++] = '\n';
-    memcpy(m.actions + ao, action, actLen);
-    ao += actLen;
-    m.actions[ao] = 0;
-    if (!m.due[0]) copyUtf8(m.due, sizeof(m.due), iso);
-    occ++;
-    return true;
-}
-
-// Expand meta.repeat into dues/actions for a short window starting at today
-// (clamped to from/until). Keeps Today / Tasks / tick masks working without
-// storing hundreds of dates on the card.
-static void expandRepeatWindow(Meta &m) {
-    if (!m.hasRepeat) return;
-    if (!m.repeatFrom[0] || !m.repeatUntil[0]) return;
-
-    char today[16] = "";
-    clockDateIso(today, sizeof(today));
-    if (!today[0]) {
-        strncpy(today, m.repeatFrom, 10);
-        today[10] = 0;
-    }
-
-    char start[11] = "";
-    if (cmpIsoDate10(today, m.repeatFrom) < 0) {
-        memcpy(start, m.repeatFrom, 10);
-        start[10] = 0;
-    } else {
-        memcpy(start, today, 10);
-        start[10] = 0;
-    }
-    if (cmpIsoDate10(start, m.repeatUntil) > 0) return;
-
-    const char *action = m.repeatAction[0] ? m.repeatAction
-                                           : (m.title[0] ? m.title : "提醒");
-    char times[4][6];
-    int nTimes = collectRepeatTimes(m, times);
-    // All-day: one synthetic empty time so the loop runs once with date-only ISO.
-    if (nTimes <= 0) {
-        times[0][0] = 0;
-        nTimes = 1;
-    }
-
-    m.dues[0] = 0;
-    m.actions[0] = 0;
-    m.due[0] = 0;
-    size_t duo = 0, ao = 0;
-    int occ = 0;
-
-    if (!strcmp(m.repeatFreq, "daily")) {
-        char day[11];
-        memcpy(day, start, 11);
-        bool allDay = !m.repeatTimes[0];
-        for (int dayNo = 0; dayNo < 40 && occ < kMaxRepeatOcc; dayNo++) {
-            if (cmpIsoDate10(day, m.repeatUntil) > 0) break;
-            if (allDay) {
-                if (!appendRepeatOcc(m, duo, ao, occ, day, action)) break;
-            } else {
-            for (int t = 0; t < nTimes && occ < kMaxRepeatOcc; t++) {
-                if (!times[t][0]) continue;
-                char iso[20];
-                snprintf(iso, sizeof(iso), "%sT%s", day, times[t]);
-                if (!appendRepeatOcc(m, duo, ao, occ, iso, action)) break;
-            }
-            }
-            char next[11];
-            if (!shiftIsoDate(day, 1, next, sizeof(next))) break;
-            memcpy(day, next, 11);
-        }
-        if (occ > 0) {
-            Serial.printf("[repeat] daily %s..%s x%d -> %d occ (from %s)\n", m.repeatFrom,
-                          m.repeatUntil, nTimes, occ, start);
-        }
-        return;
-    }
-
-    if (!strcmp(m.repeatFreq, "weekly")) {
-        uint8_t mask = byDayMaskFromCodes(m.repeatByDay);
-        if (!mask) return;  // weekly needs byDay; clock is optional (all-day)
-        char day[11];
-        memcpy(day, start, 11);
-        bool allDay = !m.repeatTimes[0];
-        for (int dayNo = 0; dayNo < 60 && occ < kMaxRepeatOcc; dayNo++) {
-            if (cmpIsoDate10(day, m.repeatUntil) > 0) break;
-            int wd = isoWday(day);
-            if (wd >= 0 && (mask & (1u << wd))) {
-                if (allDay) {
-                    if (!appendRepeatOcc(m, duo, ao, occ, day, action)) break;
-                } else {
-                for (int t = 0; t < nTimes && occ < kMaxRepeatOcc; t++) {
-                    if (!times[t][0]) continue;
-                    char iso[20];
-                    snprintf(iso, sizeof(iso), "%sT%s", day, times[t]);
-                    if (!appendRepeatOcc(m, duo, ao, occ, iso, action)) break;
-                }
-                }
-            }
-            char next[11];
-            if (!shiftIsoDate(day, 1, next, sizeof(next))) break;
-            memcpy(day, next, 11);
-        }
-        if (occ > 0) {
-            Serial.printf("[repeat] weekly byDay=%s %s..%s x%d -> %d occ (from %s)\n",
-                          m.repeatByDay, m.repeatFrom, m.repeatUntil, nTimes, occ, start);
-        }
-        return;
-    }
-
-    if (!strcmp(m.repeatFreq, "monthly")) {
-        int mdays[8];
-        int nDays = collectMonthdays(m, mdays);
-        if (nDays <= 0) return;
-        int y = 0, mo = 0, d = 0;
-        if (!parseIsoDate(start, y, mo, d)) return;
-        for (int i = 0; i < 36 && occ < kMaxRepeatOcc; i++) {
-            int dim = daysInMonth(y, mo);
-            bool pastUntil = false;
-            for (int di = 0; di < nDays && occ < kMaxRepeatOcc; di++) {
-                int useDay = mdays[di];
-                if (useDay > dim) continue;
-                char day[11];
-                snprintf(day, sizeof(day), "%04d-%02d-%02d", y, mo, useDay);
-                if (cmpIsoDate10(day, m.repeatFrom) < 0) continue;
-                if (cmpIsoDate10(day, start) < 0) continue;
-                if (cmpIsoDate10(day, m.repeatUntil) > 0) {
-                    pastUntil = true;
-                    break;
-                }
-                for (int t = 0; t < nTimes && occ < kMaxRepeatOcc; t++) {
-                    char iso[20];
-                    if (times[t][0])
-                        snprintf(iso, sizeof(iso), "%sT%s", day, times[t]);
-                    else
-                        snprintf(iso, sizeof(iso), "%s", day);
-                    if (!appendRepeatOcc(m, duo, ao, occ, iso, action)) break;
-                }
-            }
-            if (pastUntil) break;
-            mo++;
-            if (mo > 12) {
-                mo = 1;
-                y++;
-            }
-        }
-        if (occ > 0) {
-            Serial.printf("[repeat] monthly days=%s %s..%s -> %d occ (from %s)\n",
-                          m.repeatMonthdays[0] ? m.repeatMonthdays : "?", m.repeatFrom,
-                          m.repeatUntil, occ, start);
-        }
-        return;
-    }
-
-    if (!strcmp(m.repeatFreq, "yearly")) {
-        YearDate ydates[6];
-        int nDates = collectYearDates(m, ydates);
-        if (nDates <= 0) return;
-        int y = 0, mo = 0, d = 0;
-        if (!parseIsoDate(start, y, mo, d)) return;
-        for (int i = 0; i < 20 && occ < kMaxRepeatOcc; i++, y++) {
-            bool pastUntil = false;
-            for (int di = 0; di < nDates && occ < kMaxRepeatOcc; di++) {
-                int useDay = ydates[di].day;
-                int useMo = ydates[di].month;
-                if (useDay > daysInMonth(y, useMo)) continue;
-                char day[11];
-                snprintf(day, sizeof(day), "%04d-%02d-%02d", y, useMo, useDay);
-                if (cmpIsoDate10(day, m.repeatFrom) < 0) continue;
-                if (cmpIsoDate10(day, start) < 0) continue;
-                if (cmpIsoDate10(day, m.repeatUntil) > 0) {
-                    pastUntil = true;
-                    break;
-                }
-                for (int t = 0; t < nTimes && occ < kMaxRepeatOcc; t++) {
-                    char iso[20];
-                    if (times[t][0])
-                        snprintf(iso, sizeof(iso), "%sT%s", day, times[t]);
-                    else
-                        snprintf(iso, sizeof(iso), "%s", day);
-                    if (!appendRepeatOcc(m, duo, ao, occ, iso, action)) break;
-                }
-            }
-            if (pastUntil) break;
-        }
-        if (occ > 0) {
-            Serial.printf("[repeat] yearly dates=%s %s..%s -> %d occ (from %s)\n",
-                          m.repeatDates[0] ? m.repeatDates : "?", m.repeatFrom,
-                          m.repeatUntil, occ, start);
-        }
-    }
-}
-
-static bool fieldStr(const String &body, const char *key, char *out, size_t n);
-
-// Parses "repeat":{...} from meta.json body into Meta.
-static void fieldRepeatObject(const String &body, Meta &out) {
-    out.hasRepeat = false;
-    out.repeatFreq[0] = out.repeatFrom[0] = out.repeatUntil[0] = 0;
-    out.repeatTimes[0] = out.repeatAction[0] = out.repeatByDay[0] = 0;
-    out.repeatMonthdays[0] = out.repeatDates[0] = 0;
-    out.repeatMonthday = 0;
-    out.repeatMonth = 0;
-    int at = body.indexOf("\"repeat\":{");
-    if (at < 0) at = body.indexOf("\"repeat\": {");
-    if (at < 0) return;
-    at = body.indexOf('{', at);
-    if (at < 0) return;
-    int depth = 0;
-    int end = -1;
-    for (int i = at; i < (int)body.length(); i++) {
-        if (body[i] == '{') depth++;
-        else if (body[i] == '}') {
-            depth--;
-            if (depth == 0) {
-                end = i;
-                break;
-            }
-        }
-    }
-    if (end < 0) return;
-    String obj = body.substring(at, end + 1);
-    fieldStr(obj, "freq", out.repeatFreq, sizeof(out.repeatFreq));
-    fieldStr(obj, "from", out.repeatFrom, sizeof(out.repeatFrom));
-    fieldStr(obj, "until", out.repeatUntil, sizeof(out.repeatUntil));
-    fieldStr(obj, "action", out.repeatAction, sizeof(out.repeatAction));
-    auto parseIntField = [&](const char *key, int lo, int hi) -> int {
-        char pat[24];
-        snprintf(pat, sizeof(pat), "\"%s\"", key);
-        int kAt = obj.indexOf(pat);
-        if (kAt < 0) return 0;
-        kAt = obj.indexOf(':', kAt);
-        if (kAt < 0) return 0;
-        kAt++;
-        while (kAt < (int)obj.length() &&
-               (obj[kAt] == ' ' || obj[kAt] == '"' || obj[kAt] == '\t')) kAt++;
-        int v = atoi(obj.c_str() + kAt);
-        return (v >= lo && v <= hi) ? v : 0;
-    };
-    out.repeatMonthday = parseIntField("monthday", 1, 31);
-    out.repeatMonth = parseIntField("month", 1, 12);
-    auto parseStringArrayJoined = [&](const char *key, char *dest, size_t destN,
-                                      char sep) {
-        dest[0] = 0;
-        char pat[24];
-        snprintf(pat, sizeof(pat), "\"%s\":[", key);
-        int kAt = obj.indexOf(pat);
-        if (kAt < 0) return;
-        kAt += (int)strlen(pat);
-        size_t o = 0;
-        while (kAt < (int)obj.length() && o + 1 < destN) {
-            char c = obj[kAt++];
-            if (c == ']') break;
-            if (c != '"') continue;
-            if (o > 0 && o + 1 < destN) dest[o++] = sep;
-            while (kAt < (int)obj.length() && o + 1 < destN) {
-                char d = obj[kAt++];
-                if (d == '"') break;
-                dest[o++] = d;
-            }
-        }
-        dest[o] = 0;
-    };
-    // monthdays: [1, 15] → "1,15" (integers; whitespace-tolerant)
-    auto parseIntArrayJoined = [&](const char *key, char *dest, size_t destN) {
-        dest[0] = 0;
-        char pat[24];
-        snprintf(pat, sizeof(pat), "\"%s\"", key);
-        int kAt = obj.indexOf(pat);
-        if (kAt < 0) return;
-        kAt = obj.indexOf('[', kAt);
-        if (kAt < 0) return;
-        kAt++;
-        size_t o = 0;
-        while (kAt < (int)obj.length() && o + 1 < destN) {
-            char c = obj[kAt];
-            if (c == ']') break;
-            if (c >= '0' && c <= '9') {
-                if (o > 0 && o + 1 < destN) dest[o++] = ',';
-                while (kAt < (int)obj.length() && obj[kAt] >= '0' && obj[kAt] <= '9' &&
-                       o + 1 < destN)
-                    dest[o++] = obj[kAt++];
-                continue;
-            }
-            kAt++;
-        }
-        dest[o] = 0;
-    };
-    parseStringArrayJoined("times", out.repeatTimes, sizeof(out.repeatTimes), '\n');
-    parseStringArrayJoined("byDay", out.repeatByDay, sizeof(out.repeatByDay), ',');
-    parseIntArrayJoined("monthdays", out.repeatMonthdays, sizeof(out.repeatMonthdays));
-    parseStringArrayJoined("dates", out.repeatDates, sizeof(out.repeatDates), ',');
-    // Legacy single monthday → seed monthdays when array absent.
-    if (!out.repeatMonthdays[0] && out.repeatMonthday >= 1 && out.repeatMonthday <= 31) {
-        snprintf(out.repeatMonthdays, sizeof(out.repeatMonthdays), "%d", out.repeatMonthday);
-    }
-    // Legacy month+monthday → seed dates when array absent.
-    if (!out.repeatDates[0] && out.repeatMonth >= 1 && out.repeatMonth <= 12 &&
-        out.repeatMonthday >= 1 && out.repeatMonthday <= 31) {
-        snprintf(out.repeatDates, sizeof(out.repeatDates), "%02d-%02d", out.repeatMonth,
-                 out.repeatMonthday);
-    }
-    if (!out.repeatFrom[0] || !out.repeatUntil[0]) return;
-    if (!strcmp(out.repeatFreq, "daily") && out.repeatTimes[0]) {
-        out.hasRepeat = true;
-    } else if (!strcmp(out.repeatFreq, "weekly") && out.repeatTimes[0] &&
-               byDayMaskFromCodes(out.repeatByDay) != 0) {
-        out.hasRepeat = true;
-    } else if (!strcmp(out.repeatFreq, "monthly")) {
-        int mdays[8];
-        if (collectMonthdays(out, mdays) > 0) out.hasRepeat = true;
-    } else if (!strcmp(out.repeatFreq, "yearly")) {
-        YearDate ydates[6];
-        if (collectYearDates(out, ydates) > 0) out.hasRepeat = true;
-    }
-}
-
-// Pulls `"dues":["a","b"]` into a newline-joined buffer (same shape as lastDues).
-static void fieldDuesArray(const String &body, char *out, size_t n) {
-    out[0] = 0;
-    int at = body.indexOf("\"dues\":[");
-    if (at < 0) return;
-    at += 8;
-    size_t o = 0;
-    while (at < (int)body.length() && o + 1 < n) {
-        char c = body[at++];
-        if (c == ']') break;
-        if (c != '"') continue;
-        if (o > 0 && o + 1 < n) out[o++] = '\n';
-        while (at < (int)body.length() && o + 1 < n) {
-            char d = body[at++];
-            if (d == '"') break;
-            if (d == '\\' && at < (int)body.length()) d = body[at++];
-            out[o++] = d;
-        }
-    }
-    out[o] = 0;
-}
-
-// Reads one JSON string value starting at the opening quote (at points at '"').
-static bool copyJsonStringAt(const String &body, int &at, char *out, size_t n) {
-    out[0] = 0;
-    if (at >= (int)body.length() || body[at] != '"') return false;
-    at++;
-    size_t o = 0;
-    while (at < (int)body.length() && o + 1 < n) {
-        char c = body[at++];
-        if (c == '"') {
-            out[o] = 0;
-            return o > 0;
-        }
-        if (c == '\\' && at < (int)body.length()) {
-            char e = body[at++];
-            if (e == 'n') c = '\n';
-            else if (e == 't') c = ' ';
-            else if (e == 'r') continue;
-            else c = e;
-        }
-        out[o++] = c;
-    }
-    out[o] = 0;
-    return o > 0;
-}
-
-// New meta shape: "actions":[{"due":"...","action":"..."},...]
-// Fills actions text and aligned dues (overwrites duesOut). Returns true on success.
-static bool fieldActionObjects(const String &body, char *actionsOut, size_t actionsN,
-                               char *duesOut, size_t duesN) {
-    actionsOut[0] = 0;
-    duesOut[0] = 0;
-    int at = body.indexOf("\"actions\":[");
-    if (at < 0) return false;
-    at += 11;
-    while (at < (int)body.length() &&
-           (body[at] == ' ' || body[at] == '\n' || body[at] == '\r' || body[at] == '\t'))
-        at++;
-    if (at >= (int)body.length() || body[at] != '{') return false;
-
-    size_t ao = 0, duo = 0;
-    bool first = true;
-    int depth = 0;
-    int objStart = -1;
-    for (int i = at; i < (int)body.length(); i++) {
-        char c = body[i];
-        if (c == '{') {
-            if (depth == 0) objStart = i;
-            depth++;
-        } else if (c == '}') {
-            depth--;
-            if (depth == 0 && objStart >= 0) {
-                String one = body.substring(objStart, i + 1);
-                char act[160] = "";
-                char due[24] = "";
-                int p = one.indexOf("\"action\":\"");
-                if (p >= 0) {
-                    int q = one.indexOf('"', p + 8);
-                    if (q >= 0) copyJsonStringAt(one, q, act, sizeof(act));
-                }
-                p = one.indexOf("\"due\":\"");
-                if (p >= 0) {
-                    int q = one.indexOf('"', p + 5);
-                    if (q >= 0) copyJsonStringAt(one, q, due, sizeof(due));
-                }
-                if (act[0]) {
-                    if (!first) {
-                        if (ao + 1 < actionsN) actionsOut[ao++] = '\n';
-                        if (duo + 1 < duesN) duesOut[duo++] = '\n';
-                    }
-                    for (int k = 0; act[k] && ao + 1 < actionsN; k++) actionsOut[ao++] = act[k];
-                    for (int k = 0; due[k] && duo + 1 < duesN; k++) duesOut[duo++] = due[k];
-                    first = false;
-                }
-                objStart = -1;
-            }
-        } else if (c == ']' && depth == 0) {
-            break;
-        }
-    }
-    actionsOut[ao] = 0;
-    duesOut[duo] = 0;
-    return ao > 0;
-}
 
 // Minimal field reader for the flat object we write. Not a general parser: it
 // handles the escapes we produce (\\ \" \n and \uXXXX) so a summary containing
@@ -1003,54 +543,9 @@ static bool fieldList(const String &body, const char *key, char *out, size_t n, 
     return o > 0;
 }
 
-struct OccSlot {
-    char due[20];
-    char act[72];
-};
-
-static void occInsert(OccSlot *best, int &n, int cap, const char *due, const char *act) {
-    if (!act || !act[0] || !best || cap <= 0) return;
-    OccSlot item{};
-    copyUtf8(item.due, sizeof(item.due), due ? due : "");
-    copyUtf8(item.act, sizeof(item.act), act);
-    int pos = n;
-    for (int i = 0; i < n; i++) {
-        bool itemEmpty = !item.due[0];
-        bool otherEmpty = !best[i].due[0];
-        if (itemEmpty && !otherEmpty) continue;
-        if ((!itemEmpty && otherEmpty) ||
-            (!itemEmpty && !otherEmpty && strcmp(item.due, best[i].due) < 0)) {
-            pos = i;
-            break;
-        }
-    }
-    if (pos >= cap) return;
-    if (n < cap) n++;
-    for (int i = n - 1; i > pos; i--) best[i] = best[i - 1];
-    best[pos] = item;
-}
-
-static void joinOccs(const OccSlot *best, int n, char *due, size_t dueN, char *dues, size_t duesN,
-                     char *actions, size_t actionsN) {
-    if (due && dueN) due[0] = 0;
-    if (dues && duesN) dues[0] = 0;
-    if (actions && actionsN) actions[0] = 0;
-    size_t duo = 0, ao = 0;
-    for (int i = 0; i < n; i++) {
-        if (due && dueN && !due[0] && best[i].due[0]) copyUtf8(due, dueN, best[i].due);
-        if (i > 0) {
-            if (actions && ao + 1 < actionsN) actions[ao++] = '\n';
-            if (dues && duo + 1 < duesN) dues[duo++] = '\n';
-        }
-        if (actions) {
-            for (int k = 0; best[i].act[k] && ao + 1 < actionsN; k++) actions[ao++] = best[i].act[k];
-        }
-        if (dues) {
-            for (int k = 0; best[i].due[k] && duo + 1 < duesN; k++) dues[duo++] = best[i].due[k];
-        }
-    }
-    if (actions && ao < actionsN) actions[ao] = 0;
-    if (dues && duo < duesN) dues[duo] = 0;
+static void considerDue(char *due, size_t n, const char *cand) {
+    if (!due || n == 0 || !cand || !cand[0]) return;
+    if (!due[0] || strcmp(cand, due) < 0) copyUtf8(due, n, cand);
 }
 
 static void normalizeDt(const char *dt, char *out, size_t n) {
@@ -1090,11 +585,8 @@ struct TaskWalk {
     RepeatRule rules[8];
     RruleIndex indexRules[kRulesPerNote];
     int nIndexRules;
-    char shotDues[kDuesLen];
-    char shotActs[kActionsLen];
     char due[20];
-    char dues[kDuesLen];
-    char actions[kActionsLen];
+    char taskTitles[kTaskTitlesLen];
 };
 
 static int collectRruleSet(const String &one, char rules[][160], int maxN) {
@@ -1121,19 +613,12 @@ static int collectRruleSet(const String &one, char rules[][160], int maxN) {
     return n;
 }
 
-// until inside the RRULE wins. Otherwise a sibling until (older cards), then
-// COUNT, then about ten years when the user never named an end date.
-static void boundUntil(const RruleParsed &rp, const char *from, const char *siblingUntil,
-                       char *out, size_t n) {
+// UNTIL inside the RRULE wins; else COUNT; else about ten years when unnamed.
+static void boundUntil(const RruleParsed &rp, const char *from, char *out, size_t n) {
     if (!out || n < 11) return;
     out[0] = 0;
     if (rp.until[0]) {
         memcpy(out, rp.until, 10);
-        out[10] = 0;
-        return;
-    }
-    if (siblingUntil && strlen(siblingUntil) >= 10) {
-        memcpy(out, siblingUntil, 10);
         out[10] = 0;
         return;
     }
@@ -1154,18 +639,16 @@ static void boundUntil(const RruleParsed &rp, const char *from, const char *sibl
     shiftIsoDate(from, days, out, n);
 }
 
-static bool expandOneRrule(const char *rrule, const char *dueOne, const char *siblingUntil,
-                           const char *title, TaskWalk &w, OccSlot *best, int &nBest) {
+static bool expandOneRrule(const char *rrule, const char *dueOne, const char *title, TaskWalk &w) {
     if (!rrule || !rrule[0] || !dueOne || strlen(dueOne) < 10) return false;
     RruleParsed rp;
     if (!rruleParseOne(rrule, &rp) || !rp.ok) return false;
-    // The 16-row window only expands the simple subset. Interval, ordinals,
-    // month-end and BYSETPOS are answered from the RAM rule instead.
+    // Simple subset only; interval/ordinals/BYSETPOS stay on the RAM rule pool.
     if (rp.interval > 1 || rp.bysetpos != 0) return false;
     if (rp.byDay[0] && strpbrk(rp.byDay, "0123456789")) return false;
     if (rp.monthdays[0] && strchr(rp.monthdays, '-')) return false;
     char until[16] = "";
-    boundUntil(rp, dueOne, siblingUntil, until, sizeof(until));
+    boundUntil(rp, dueOne, until, sizeof(until));
     if (strlen(until) < 10) return false;
 
     static Meta rule;
@@ -1201,11 +684,7 @@ static bool expandOneRrule(const char *rrule, const char *dueOne, const char *si
         ok = false;
     if (!ok) return false;
     rule.hasRepeat = true;
-    // Do not expandRepeatWindow here. The 16-row dues walk + Serial spam was
-    // blowing loopTask when / rebuilt ~93 metas. Catalog rrules answer "when";
-    // walkTasks inserts one title row per task for labels.
-    (void)best;
-    (void)nBest;
+    // Catalog rrules answer "when"; walkTasks inserts one title row per task.
     if (w.nRules < 8) {
         RepeatRule &dst = w.rules[w.nRules++];
         memset(&dst, 0, sizeof(dst));
@@ -1360,7 +839,7 @@ static uint8_t freqOf(const char *freq) {
 }
 
 static void pushParsedRule(TaskWalk &w, const RruleParsed &rp, const char *dueOne,
-                           const char *siblingUntil, uint8_t taskIdx, uint8_t fuzzy) {
+                           uint8_t taskIdx, uint8_t fuzzy) {
     RruleIndex r = {};
     r.freq = freqOf(rp.freq);
     if (!r.freq) return;
@@ -1372,8 +851,7 @@ static void pushParsedRule(TaskWalk &w, const RruleParsed &rp, const char *dueOn
     r.task_idx = taskIdx;
     r.fuzzy_period = fuzzy;
     fillClock(r, rp, dueOne);
-    const char *untilSrc = rp.until[0] ? rp.until : siblingUntil;
-    if (untilSrc && strlen(untilSrc) >= 10) r.until_ts = (uint32_t)dayStartTs(untilSrc);
+    if (rp.until[0]) r.until_ts = (uint32_t)dayStartTs(rp.until);
 
     int nDays = countCsv(rp.monthdays);
     int nOrd = byDayHasOrdinal(rp.byDay) ? countCsv(rp.byDay) : 0;
@@ -1382,7 +860,7 @@ static void pushParsedRule(TaskWalk &w, const RruleParsed &rp, const char *dueOn
         r.count = 0;
         if (!r.until_ts) {
             char until[16] = "";
-            boundUntil(rp, dueOne, siblingUntil, until, sizeof(until));
+            boundUntil(rp, dueOne, until, sizeof(until));
             if (until[0]) r.until_ts = (uint32_t)dayStartTs(until);
         }
     }
@@ -1430,12 +908,12 @@ static void pushParsedRule(TaskWalk &w, const RruleParsed &rp, const char *dueOn
 }
 
 static void rememberIndexRules(TaskWalk &w, const char *dueOne, char ruleSet[][160], int nSet,
-                               const char *siblingUntil, uint8_t taskIdx, uint8_t fuzzy) {
+                               uint8_t taskIdx, uint8_t fuzzy) {
     int before = w.nIndexRules;
     for (int i = 0; i < nSet; i++) {
         RruleParsed rp;
         if (!rruleParseOne(ruleSet[i], &rp) || !rp.ok) continue;
-        pushParsedRule(w, rp, dueOne, siblingUntil, taskIdx, fuzzy);
+        pushParsedRule(w, rp, dueOne, taskIdx, fuzzy);
     }
     if (w.nIndexRules != before) return;
     if (dueOne && dueOne[0])
@@ -1457,9 +935,7 @@ static void walkTasks(const String &body, TaskWalk &w) {
     if (at >= (int)body.length() || body[at] != '[') return;
     w.found = true;
 
-    static OccSlot best[16];
-    int nBest = 0;
-    size_t shotD = 0, shotA = 0;
+    size_t titlesUsed = 0;
     int seen = 0;
     int depth = 0;
     int objStart = -1;
@@ -1488,68 +964,39 @@ static void walkTasks(const String &body, TaskWalk &w) {
                 String one = body.substring(objStart, i + 1);
                 char title[kTitleLen] = "";
                 char dtstart[32] = "";
-                char rrule[192] = "";
-                char until[16] = "";
                 char repeatFrom[24] = "";
                 fieldStr(one, "title", title, sizeof(title));
                 fieldStr(one, "dtstart", dtstart, sizeof(dtstart));
-                fieldStr(one, "rrule", rrule, sizeof(rrule));
-                fieldStr(one, "until", until, sizeof(until));
                 fieldStr(one, "repeat_from", repeatFrom, sizeof(repeatFrom));
                 char dueOne[20] = "";
                 normalizeDt(dtstart, dueOne, sizeof(dueOne));
                 if (!title[0]) copyUtf8(title, sizeof(title), "提醒");
+                appendNlField(w.taskTitles, sizeof(w.taskTitles), titlesUsed, title);
 
                 static char ruleSet[4][160];
                 int nSet = collectRruleSet(one, ruleSet, 4);
-                bool legacy = false;
-                if (nSet == 0 && rrule[0]) {
-                    copyUtf8(ruleSet[0], sizeof(ruleSet[0]), rrule);
-                    nSet = 1;
-                    legacy = true;
-                }
                 // Completion-relative gaps depend on the tick, which this pass
                 // does not know. Keep the first dtstart only.
                 if (!strcmp(repeatFrom, "COMPLETION_DATE")) nSet = 0;
-                rememberIndexRules(w, dueOne, ruleSet, nSet, legacy ? until : "",
-                                   (uint8_t)(seen - 1), fuzzyOf(one));
-                bool recur = false;
-                int before = nBest;
-                for (int ri = 0; ri < nSet; ri++) {
-                    if (expandOneRrule(ruleSet[ri], dueOne, legacy ? until : "", title, w, best,
-                                       nBest))
-                        recur = true;
-                }
-                // A finished COUNT/UNTIL leaves the forward window empty. Keep the
-                // first dtstart so the card still shows when that series happened.
-                if (recur && nBest == before && dueOne[0])
-                    occInsert(best, nBest, 16, dueOne, title);
-                if (!recur) {
-                    occInsert(best, nBest, 16, dueOne, title);
-                    if (dueOne[0]) {
-                        appendNlField(w.shotDues, sizeof(w.shotDues), shotD, dueOne);
-                        appendNlField(w.shotActs, sizeof(w.shotActs), shotA, title);
-                    }
-                }
+                rememberIndexRules(w, dueOne, ruleSet, nSet, (uint8_t)(seen - 1), fuzzyOf(one));
+                for (int ri = 0; ri < nSet; ri++) expandOneRrule(ruleSet[ri], dueOne, title, w);
+                considerDue(w.due, sizeof(w.due), dueOne);
                 objStart = -1;
             }
         } else if (c == ']' && depth == 0) {
             break;
         }
     }
-    joinOccs(best, nBest, w.due, sizeof(w.due), w.dues, sizeof(w.dues), w.actions,
-             sizeof(w.actions));
 }
 
 static TaskWalk gTaskWalk;
 
-bool projectTasksBody(const String &body, char *due, size_t dueN, char *dues, size_t duesN,
-                      char *actions, size_t actionsN) {
+bool projectTasksBody(const String &body, char *due, size_t dueN, char *taskTitles,
+                      size_t taskTitlesN) {
     walkTasks(body, gTaskWalk);
     if (!gTaskWalk.found) return false;
     if (due && dueN) copyUtf8(due, dueN, gTaskWalk.due);
-    if (dues && duesN) copyUtf8(dues, duesN, gTaskWalk.dues);
-    if (actions && actionsN) copyUtf8(actions, actionsN, gTaskWalk.actions);
+    if (taskTitles && taskTitlesN) copyUtf8(taskTitles, taskTitlesN, gTaskWalk.taskTitles);
     return true;
 }
 
@@ -1564,13 +1011,10 @@ static bool parseMetaBody(const String &body, Meta &out) {
         out.facts[0] = 0;
     fieldStr(body, "created", out.created, sizeof(out.created));
     out.someday = body.indexOf("\"someday\":true") >= 0;
-    out.due[0] = out.dues[0] = out.actions[0] = 0;
+    out.due[0] = out.taskTitles[0] = 0;
     out.hasRepeat = false;
-    // Occurrences shown on Today / Tasks / calendar come only from tasks[].
-    // Index rules stay on gTaskWalk: copying them onto Meta put another
-    // ~100 bytes into the Meta{} temporary and tripped the loopTask canary.
-    projectTasksBody(body, out.due, sizeof(out.due), out.dues, sizeof(out.dues),
-                     out.actions, sizeof(out.actions));
+    // Schedule comes only from tasks[]; rules stay on gTaskWalk for catalog.
+    projectTasksBody(body, out.due, sizeof(out.due), out.taskTitles, sizeof(out.taskTitles));
     return true;
 }
 
@@ -1598,11 +1042,10 @@ static void fillMemoFromMeta(MemoItem *out, const char *stem, Kind fallbackKind,
                     : fallbackKind;
     copyTitle(out->title, m.title[0] ? m.title : stem);
     copyUtf8(out->due, sizeof(out->due), m.due);
-    copyUtf8(out->dues, sizeof(out->dues), m.dues);
     out->someday = m.someday;
     copyUtf8(out->summary, sizeof(out->summary), m.summary);
     copyUtf8(out->topics, sizeof(out->topics), m.topics);
-    copyUtf8(out->actions, sizeof(out->actions), m.actions);
+    copyUtf8(out->taskTitles, sizeof(out->taskTitles), m.taskTitles);
     copyUtf8(out->facts, sizeof(out->facts), m.facts);
     copyUtf8(out->created, sizeof(out->created), m.created);
 }
@@ -1947,16 +1390,9 @@ static uint16_t durSecOfWav(Kind kind, const char *stem) {
 }
 
 static void addItem(const char *base, const char *title, Kind kind, const char *due,
-                    bool someday, const char *summary = "", const char *topics = "",
-                    const char *actions = "", const char *facts = "",
-                    const char *created = "", const char *dues = "",
+                    bool someday, const char *created = "",
                     const RruleIndex *rules = nullptr, int nRules = 0,
                     uint16_t durSec = 0) {
-    (void)summary;
-    (void)topics;
-    (void)actions;
-    (void)facts;
-    (void)dues;
     if (!ensureIndexMem()) return;
     for (int i = 0; i < nItems; i++) {
         if (!strcmp(items[i].file, base)) {
@@ -1985,10 +1421,9 @@ static void addItem(const char *base, const char *title, Kind kind, const char *
 }
 
 bool addMemo(const char *file, const char *title, Kind kind, const char *due, bool someday,
-             const char *summary, const char *topics, const char *actions,
-             const char *facts, const char *created, const char *dues) {
+             const char *created) {
     if (!file || !file[0]) return false;
-    addItem(file, title, kind, due, someday, summary, topics, actions, facts, created, dues);
+    addItem(file, title, kind, due, someday, created);
     for (int i = 0; i < nItems; i++) {
         if (strcmp(items[i].file, file)) continue;
         loadRulesFromFile(items[i], kind);
@@ -2037,32 +1472,15 @@ bool memoNthNlField(const char *s, int idx, char *out, size_t n) {
     return false;
 }
 
-bool memoOccurrencesPaired(const MemoItem *m) {
-    if (!m || !m->actions[0] || !m->dues[0]) return false;
-    int na = memoNlFieldCount(m->actions);
-    int nd = memoNlFieldCount(m->dues);
-    return na > 0 && na == nd;
+int memoTaskTitleCount(const MemoItem *m) {
+    if (!m || !m->taskTitles[0]) return 0;
+    return memoNlFieldCount(m->taskTitles);
 }
 
-int memoOccurrenceCount(const MemoItem *m) {
-    if (!m) return 0;
-    if (memoOccurrencesPaired(m)) return memoNlFieldCount(m->actions);
-    if (m->actions[0]) return memoNlFieldCount(m->actions);
-    if (m->dues[0]) return memoNlFieldCount(m->dues);
-    return 0;
-}
-
-bool memoNthOccurrence(const MemoItem *m, int idx, char *dueOut, size_t dueN, char *actOut,
-                       size_t actN) {
-    if (dueOut && dueN) dueOut[0] = 0;
-    if (actOut && actN) actOut[0] = 0;
+bool memoTaskTitleAt(const MemoItem *m, int idx, char *out, size_t n) {
+    if (out && n) out[0] = 0;
     if (!m || idx < 0) return false;
-    bool gotDue = false, gotAct = false;
-    if (m->dues[0] && dueOut && dueN)
-        gotDue = memoNthNlField(m->dues, idx, dueOut, dueN);
-    if (m->actions[0] && actOut && actN)
-        gotAct = memoNthNlField(m->actions, idx, actOut, actN);
-    return gotDue || gotAct;
+    return memoNthNlField(m->taskTitles, idx, out, n);
 }
 
 int memoCount(Kind kind) {
@@ -2169,16 +1587,14 @@ int scanAudioFiles() {
                             if (line.length()) copyTitle(m.title, line.c_str());
                         }
                     }
-                    addItem(stem, m.title[0] ? m.title : stem, k, m.due, m.someday, m.summary,
-                            m.topics, m.actions, m.facts, m.created, m.dues,
+                    addItem(stem, m.title[0] ? m.title : stem, k, m.due, m.someday, m.created,
                             haveMeta ? gTaskWalk.indexRules : nullptr,
                             haveMeta ? gTaskWalk.nIndexRules : 0,
                             durSecFromBytes(entry.size()));
                     added++;
                 }
             }
-            // Meta-only "occurrence" clones from the old expand path are ignored:
-            // one recording stays one card; multi-day schedules live in dues[].
+            // One recording stays one card; schedules live in the rrule pool.
             entry.close();
             entry = dir.openNextFile();
         }
@@ -2291,32 +1707,7 @@ bool loadNoteMeta(Kind kind, const char *stem, MemoItem *out) {
     return true;
 }
 
-bool loadNoteRepeat(Kind kind, const char *stem, RepeatRule *out) {
-    if (!out) return false;
-    memset(out, 0, sizeof(*out));
-    if (!sdOk || !stem || !stem[0]) return false;
-    static Meta m;
-    clearMeta(m);
-    if (!readMeta(kind, stem, m) || !m.hasRepeat) return false;
-    out->valid = true;
-    copyUtf8(out->freq, sizeof(out->freq), m.repeatFreq);
-    copyUtf8(out->from, sizeof(out->from), m.repeatFrom);
-    copyUtf8(out->until, sizeof(out->until), m.repeatUntil);
-    copyUtf8(out->times, sizeof(out->times), m.repeatTimes);
-    copyUtf8(out->action, sizeof(out->action),
-             m.repeatAction[0] ? m.repeatAction : m.title);
-    out->monthday = m.repeatMonthday;
-    out->month = m.repeatMonth;
-    copyUtf8(out->byDay, sizeof(out->byDay), m.repeatByDay);
-    copyUtf8(out->monthdays, sizeof(out->monthdays), m.repeatMonthdays);
-    copyUtf8(out->dates, sizeof(out->dates), m.repeatDates);
-    return true;
-}
-
-int loadNoteSchedules(Kind kind, const char *stem, RepeatRule *out, int maxOut, char *shotDues,
-                      size_t shotDuesN, char *shotActs, size_t shotActsN, bool *hasTasks) {
-    if (shotDues && shotDuesN) shotDues[0] = 0;
-    if (shotActs && shotActsN) shotActs[0] = 0;
+int loadNoteSchedules(Kind kind, const char *stem, RepeatRule *out, int maxOut, bool *hasTasks) {
     if (hasTasks) *hasTasks = false;
     if (!sdOk || !stem || !stem[0] || !out || maxOut <= 0) return 0;
     char path[64];
@@ -2333,8 +1724,6 @@ int loadNoteSchedules(Kind kind, const char *stem, RepeatRule *out, int maxOut, 
     int n = gTaskWalk.nRules;
     if (n > maxOut) n = maxOut;
     for (int i = 0; i < n; i++) out[i] = gTaskWalk.rules[i];
-    if (shotDues && shotDuesN) copyUtf8(shotDues, shotDuesN, gTaskWalk.shotDues);
-    if (shotActs && shotActsN) copyUtf8(shotActs, shotActsN, gTaskWalk.shotActs);
     return n;
 }
 

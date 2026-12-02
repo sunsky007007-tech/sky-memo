@@ -24,12 +24,12 @@ BATTERY_Y = 14
 BATTERY_H = 12
 
 # From ui.cpp Home: const int rowY[3] = {124, 154, 184}; rowH = 26;
-# fillRoundRect(..., y - 16, ..., rowH, ...)
+# fillRoundRect(..., y - 16, ..., rowH, ...) → box [y-16, y-16+rowH-1]
 ROW_Y = [124, 154, 184]
+ROW_H = 26
 BOX_UP = 16
-BOX_DOWN = 10  # rowH 26 → bottom = baseline - 16 + 26
 TEXT_ASCENT = 9  # FreeSansBold9pt7b ink above the baseline
-STATUS_Y = 196   # unused on Home (no footer); kept for script compatibility
+# Home has no footer/status line (bezel clips ~y=196); do not invent one.
 HEADER_RULE = 96
 TITLE_BASELINE = 86
 TITLE_ASCENT = 18
@@ -77,9 +77,10 @@ def bands():
     out.append(("rule", HEADER_RULE, HEADER_RULE))
     for i, y in enumerate(ROW_Y):
         # The highlight box, which is the tallest part of the row.
-        out.append((f"row{i} box", y + BOX_UP - 22, y + BOX_UP - 1))
+        box_top = y - BOX_UP
+        box_bot = box_top + ROW_H - 1
+        out.append((f"row{i} box", box_top, box_bot))
         out.append((f"row{i} text", y - TEXT_ASCENT, y))
-    out.append(("status", STATUS_Y - 7, STATUS_Y))
     return out
 
 def main():
@@ -93,8 +94,7 @@ def main():
         print(f"{name:14} {top:4} {bot:6}")
 
     print("\noverlaps:")
-    # Only compare distinct rows and the status line; the box and text of the
-    # same row are expected to overlap.
+    # Only compare distinct rows; the box and text of the same row overlap.
     def row_of(name):
         return name.split()[0]
 

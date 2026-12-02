@@ -57,8 +57,9 @@ WAV on the card, then plays locally so Wi-Fi jitter does not interrupt speech.
 
 `meta.json` is written by the device after the LLM answers. The filing schema’s
 schedule authority is **`tasks[]`** (`dtstart`, `rrule_set`, `time_meta`, …).
-The device expands those into RAM `due` / `dues[]` / `actions[]` for Today, Ask,
-and the web UI. Legacy `actions:[{due,action}]` on old cards is still readable.
+The device projects those into a catalog rrule pool plus RAM `due` /
+`taskTitles` for Today, Ask, and the web UI. Card meta does not store
+top-level `due` / `dues` / `actions` / `repeat`; only `tasks[]` is authoritative.
 
 ```json
 {"title":"观看灯光秀","kind":"note","someday":false,

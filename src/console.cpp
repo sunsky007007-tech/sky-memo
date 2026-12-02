@@ -545,8 +545,7 @@ static void run(const char *cmd) {
             return;
         }
         if (!strcmp(stem, "repeat")) {
-            // Demo: one calendar note with repeat daily 08:00/20:00 for ~1 year.
-            // meta stores the rule; load expands a short window into dues/actions.
+            // Demo: calendar note with two DAILY rrules (08:15 / 20:45) ~1 year.
             if (!sdReady()) {
                 Serial.println("no SD card");
                 return;
@@ -565,13 +564,10 @@ static void run(const char *cmd) {
             clockDateIso(today, sizeof(today));
             if (!today[0]) strcpy(today, "2026-11-18");
             char until[16];
-            // ~365 days ahead: same month/day next year.
             int y = atoi(today), mo = atoi(today + 5), d = atoi(today + 8);
             y += 1;
-            snprintf(until, sizeof(until), "%04d-%02d-%02d", y, mo, d);
-            until[10] = 0;
+            snprintf(until, sizeof(until), "%04d%02d%02d", y, mo, d);
 
-            // Tiny silence WAV so the note appears in lists.
             const uint32_t rate = 16000;
             const uint32_t samples = rate / 2;
             const uint32_t dataBytes = samples * 2;
@@ -606,13 +602,20 @@ static void run(const char *cmd) {
                 return;
             }
             mf.printf(
-                "{\"title\":\"每天早晚吃药\",\"kind\":\"calendar\",\"due\":\"%sT08:00\","
-                "\"someday\":false,\"summary\":\"一年内每天上午8点和晚上8点服药。\","
-                "\"topics\":[\"健康\",\"吃药\"],\"actions\":[],\"facts\":[],\"dues\":[],"
+                "{\"title\":\"每天早晚吃药\",\"kind\":\"calendar\",\"someday\":false,"
+                "\"summary\":\"一年内每天上午8点和晚上8点服药。\","
+                "\"topics\":[\"健康\",\"吃药\"],\"facts\":[],"
                 "\"created\":\"%sT12:00\","
-                "\"repeat\":{\"freq\":\"daily\",\"times\":[\"08:00\",\"20:00\"],"
-                "\"from\":\"%s\",\"until\":\"%s\",\"action\":\"吃药\"}}",
-                today, today, today, until);
+                "\"tasks\":[{\"title\":\"吃药\",\"dtstart\":\"%sT08:00:00\","
+                "\"timezone\":\"Asia/Shanghai\","
+                "\"rrule_set\":[\"FREQ=DAILY;UNTIL=%s;BYHOUR=8;BYMINUTE=0\","
+                "\"FREQ=DAILY;UNTIL=%s;BYHOUR=20;BYMINUTE=0\"],"
+                "\"time_meta\":{\"is_all_day\":false,\"fuzzy_period\":null,"
+                "\"duration_minutes\":null},"
+                "\"exceptions\":{\"holiday_policy\":\"NONE\",\"lunar_rule\":null},"
+                "\"repeat_from\":\"DUE_DATE\","
+                "\"human_readable_summary\":\"每天 08:00 与 20:00 吃药\"}]}",
+                today, today, until, until);
             mf.close();
 
             File tf = SD_MMC.open(txtPath, FILE_WRITE);
@@ -621,11 +624,9 @@ static void run(const char *cmd) {
                 tf.close();
             }
 
-            // Do not scanAudioFiles() here: Meta (~1.7 KB) on top of this
-            // command's stack overflows loopTask (canary). User runs S / reboot.
-            Serial.printf("wrote %s with repeat daily 08:00/20:00 %s..%s; "
-                          "run S (or reboot) then check Home CALENDAR / web Today\n",
-                          base, today, until);
+            Serial.printf("wrote %s with DAILY rrules 08:00/20:00 until %s; "
+                          "run S (or reboot) then check Home / web Today\n",
+                          base, until);
             return;
         }
         if (!strcmp(stem, "monthdays") || !strcmp(stem, "yeardates")) {
@@ -684,27 +685,41 @@ static void run(const char *cmd) {
                 Serial.println("cannot write demo meta");
                 return;
             }
+            char untilCompact[16];
+            {
+                int uy = atoi(until), umo = atoi(until + 5), ud = atoi(until + 8);
+                snprintf(untilCompact, sizeof(untilCompact), "%04d%02d%02d", uy, umo, ud);
+            }
             if (yearly) {
                 mf.printf(
-                    "{\"title\":\"每年两个纪念日\",\"kind\":\"calendar\",\"due\":\"%s\","
-                    "\"someday\":false,\"summary\":\"每年3月12日与10月1日提醒。\","
-                    "\"topics\":[\"纪念日\"],\"actions\":[],\"facts\":[],\"dues\":[],"
-                    "\"created\":\"%sT12:00\","
-                    "\"repeat\":{\"freq\":\"yearly\",\"times\":[],\"byDay\":null,"
-                    "\"monthdays\":null,\"dates\":[\"03-12\",\"10-01\"],"
-                    "\"monthday\":null,\"month\":null,"
-                    "\"from\":\"%s\",\"until\":\"%s\",\"action\":\"纪念日\"}}",
-                    today, today, today, until);
+                    "{\"title\":\"每年两个纪念日\",\"kind\":\"calendar\",\"someday\":false,"
+                    "\"summary\":\"每年3月12日与10月1日提醒。\","
+                    "\"topics\":[\"纪念日\"],\"facts\":[],"
+                    "\"created\":\"%sT12:00\",\"tasks\":["
+                    "{\"title\":\"纪念日\",\"dtstart\":\"%s\",\"timezone\":\"Asia/Shanghai\","
+                    "\"rrule_set\":[\"FREQ=YEARLY;BYMONTH=3;BYMONTHDAY=12;UNTIL=%s\","
+                    "\"FREQ=YEARLY;BYMONTH=10;BYMONTHDAY=1;UNTIL=%s\"],"
+                    "\"time_meta\":{\"is_all_day\":true,\"fuzzy_period\":null,"
+                    "\"duration_minutes\":null},"
+                    "\"exceptions\":{\"holiday_policy\":\"NONE\",\"lunar_rule\":null},"
+                    "\"repeat_from\":\"DUE_DATE\","
+                    "\"human_readable_summary\":\"每年 3/12 与 10/1\"}]}",
+                    today, today, untilCompact, untilCompact);
             } else {
                 mf.printf(
-                    "{\"title\":\"每月1号和15号交房租\",\"kind\":\"calendar\",\"due\":\"%s\","
-                    "\"someday\":false,\"summary\":\"每月1日与15日交房租。\","
-                    "\"topics\":[\"房租\"],\"actions\":[],\"facts\":[],\"dues\":[],"
-                    "\"created\":\"%sT12:00\","
-                    "\"repeat\":{\"freq\":\"monthly\",\"times\":[],\"byDay\":null,"
-                    "\"monthdays\":[1,15],\"dates\":null,\"monthday\":null,\"month\":null,"
-                    "\"from\":\"%s\",\"until\":\"%s\",\"action\":\"交房租\"}}",
-                    today, today, today, until);
+                    "{\"title\":\"每月1号和15号交房租\",\"kind\":\"calendar\",\"someday\":false,"
+                    "\"summary\":\"每月1日与15日交房租。\","
+                    "\"topics\":[\"房租\"],\"facts\":[],"
+                    "\"created\":\"%sT12:00\",\"tasks\":["
+                    "{\"title\":\"交房租\",\"dtstart\":\"%s\",\"timezone\":\"Asia/Shanghai\","
+                    "\"rrule_set\":[\"FREQ=MONTHLY;BYMONTHDAY=1;UNTIL=%s\","
+                    "\"FREQ=MONTHLY;BYMONTHDAY=15;UNTIL=%s\"],"
+                    "\"time_meta\":{\"is_all_day\":true,\"fuzzy_period\":null,"
+                    "\"duration_minutes\":null},"
+                    "\"exceptions\":{\"holiday_policy\":\"NONE\",\"lunar_rule\":null},"
+                    "\"repeat_from\":\"DUE_DATE\","
+                    "\"human_readable_summary\":\"每月 1 日与 15 日交房租\"}]}",
+                    today, today, untilCompact, untilCompact);
             }
             mf.close();
 

@@ -10,9 +10,8 @@ static const int kMaxItems = 32767;
 static const int kTitleLen = 72;
 static const int kSummaryLen = 192;
 static const int kTopicsLen = 96;
-static const int kActionsLen = 512;  // paired with dues[] (e.g. 10 punch rows)
 static const int kFactsLen = 256;
-static const int kDuesLen = 400;
+static const int kTaskTitlesLen = 256;  // newline-joined tasks[].title
 
 // The four boxes from the filing decision tree. `note` is the catch-all for
 // reference material. The string form is what the LLM returns and what the
@@ -28,14 +27,11 @@ struct MemoItem {
     char file[24];   // base name without extension, e.g. "note005"
     char title[kTitleLen];
     char created[18];  // "2026-11-14T01:23", when the recording was made
-    char due[20];    // earliest ISO due; empty when none
-    // Expanded from meta tasks[] (projectTasksBody): newline-separated ISO dues,
-    // aligned 1:1 with actions[]. Also accepts legacy actions[{due,action}] / dues[].
-    char dues[kDuesLen];
+    char due[20];    // earliest / next ISO due from tasks[] rules; empty when none
     char summary[kSummaryLen];  // one sentence from the LLM
     char topics[kTopicsLen];    // comma-separated tags
-    // Newline-separated task titles / labels (aligned with dues[]).
-    char actions[kActionsLen];
+    // Newline-joined tasks[].title (labels for Ask / Web); not stored on card.
+    char taskTitles[kTaskTitlesLen];
     char facts[kFactsLen];      // newline-separated, reference only
     uint16_t doneMask;  // unused for ticks (legacy); Open/Done is due-keyed in .done
     bool someday;
@@ -84,8 +80,7 @@ struct IndexNote {
     uint8_t nRules;
 };
 
-// Compact recurrence rule for Calendar web (not stored on every MemoItem —
-// that blew the 48-note RAM budget and the loopTask stack).
+// Compact recurrence rule for Calendar web (derived from tasks[].rrule_set).
 struct RepeatRule {
     bool valid;
     char freq[12];  // "daily" | "weekly" | "monthly" | "yearly"
@@ -96,18 +91,15 @@ struct RepeatRule {
     char byDay[28];      // comma-joined MO..SU for weekly; else empty
     char monthdays[24];  // comma-joined 1..31 for monthly (multi-day)
     char dates[40];      // comma-joined MM-DD for yearly (multi-date)
-    int monthday;  // legacy single day; 0 when monthdays/dates used
-    int month;     // legacy single month for yearly; else 0
+    int monthday;
+    int month;
 };
 
-// meta.json primary schedule is tasks[]; expanded into aligned dues[] +
-// actions[] buffers. Helpers for Today / Tasks / Ask / web.
+// Newline-field helpers (topics / facts / taskTitles).
 int memoNlFieldCount(const char *s);
 bool memoNthNlField(const char *s, int idx, char *out, size_t n);
-bool memoOccurrencesPaired(const MemoItem *m);
-int memoOccurrenceCount(const MemoItem *m);
-bool memoNthOccurrence(const MemoItem *m, int idx, char *dueOut, size_t dueN,
-                       char *actOut, size_t actN);
+int memoTaskTitleCount(const MemoItem *m);
+bool memoTaskTitleAt(const MemoItem *m, int idx, char *out, size_t n);
 
 // Mounts the card and builds the note index. With `resume` set (a deep-sleep
 // wake) the index is first looked for in the snapshot storeSuspend() left, which
@@ -134,9 +126,7 @@ int indexHitsInNextDays(const IndexNote *it, const char *fromDate, int days,
                         char dues[][20], int maxOut);
 
 bool addMemo(const char *file, const char *title, Kind kind, const char *due = "",
-             bool someday = false, const char *summary = "", const char *topics = "",
-             const char *actions = "", const char *facts = "", const char *created = "",
-             const char *dues = "");
+             bool someday = false, const char *created = "");
 
 // True when this note has a calendar rrule that hits YYYY-MM-DD.
 bool memoActiveOnDate(const MemoItem *m, const char *isoDate);
@@ -251,22 +241,16 @@ int countCardNotes();
 // Does not use the in-RAM list, so it still works after that list is full.
 bool loadNoteMeta(Kind kind, const char *stem, MemoItem *out);
 
-// Reads only the optional meta.repeat object. Used by the Calendar page so it
-// can paint every day in from..until without embedding hundreds of dues.
-bool loadNoteRepeat(Kind kind, const char *stem, RepeatRule *out);
-
-// Projects a filing document that contains "tasks" into the aligned due /
-// dues / actions buffers the Today list already reads. Returns false when
-// the document has no tasks array (legacy actions/repeat notes).
-bool projectTasksBody(const String &body, char *due, size_t dueN, char *dues, size_t duesN,
-                      char *actions, size_t actionsN);
+// Projects meta/filing JSON `tasks[]` into earliest due + task title lines.
+// Also fills the RAM rule walk used by catalog rebuild. Returns false when
+// the document has no tasks array.
+bool projectTasksBody(const String &body, char *due, size_t dueN,
+                      char *taskTitles = nullptr, size_t taskTitlesN = 0);
 
 // Calendar paint for notes filed with tasks[]. Recurring tasks become one
-// RepeatRule each (capped at maxOut). One-shot tasks are newline-joined into
-// shotDues/shotActs. *hasTasks is set when the array is present, including
-// when it is empty. Returns the number of recurring rules.
+// RepeatRule each (capped at maxOut). *hasTasks is set when the array is
+// present, including when it is empty. Returns the number of recurring rules.
 int loadNoteSchedules(Kind kind, const char *stem, RepeatRule *out, int maxOut,
-                      char *shotDues, size_t shotDuesN, char *shotActs, size_t shotActsN,
                       bool *hasTasks);
 
 // Newline-joined tasks[].human_readable_summary from meta.json. Used by the
