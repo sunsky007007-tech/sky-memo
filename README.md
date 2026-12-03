@@ -223,13 +223,9 @@ settle pass so whites firm up without a full-panel flash. A full refresh is
 reserved for rare cleanup after many differentials, or when the controller has
 no valid baseline (cold boot). See the comment block in `src/epd.cpp`.
 
-## Copyright and third parties
+## License and third parties
 
-Copyright (c) 2026 孙凯意 (Kaiyi Sun). **All rights reserved.**
-
-This project is **not** open source. See [`LICENSE`](LICENSE): no permission is
-granted to copy, modify, or redistribute the SKY sources unless you have a
-separate written agreement with the copyright holder.
+Copyright (c) 2026 孙凯意 (Kaiyi Sun). Released under the [MIT License](LICENSE).
 
 Build dependencies (Adafruit GFX / BusIO, Espressif ESP32 Arduino / ESP-IDF,
 etc.) keep their own licenses; required notices are collected in
