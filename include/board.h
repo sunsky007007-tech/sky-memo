@@ -1,7 +1,7 @@
 #pragma once
 #include <stdint.h>
 
-// Copyright (c) 2026 孙凯意 (Kaiyi Sun). All rights reserved.
+// Copyright (c) 2026 孙凯意 (Kaiyi Sun). SPDX-License-Identifier: MIT
 // See LICENSE and NOTICE at the repository root.
 
 // Waveshare ESP32-S3-ePaper-1.54 / 1.54G (ESP32-S3-PICO-1-N8R8).
